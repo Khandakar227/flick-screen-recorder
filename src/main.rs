@@ -5,6 +5,7 @@ mod controller;
 mod geometry;
 mod image;
 mod keys;
+mod mem;
 mod notify;
 mod output;
 mod portal;

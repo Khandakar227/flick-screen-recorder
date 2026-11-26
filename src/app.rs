@@ -196,6 +196,7 @@ fn run_effect(app: &adw::Application, st: &Shared, effect: Effect) {
         Effect::HideOverlay => hide_overlay(st),
         Effect::NotifySaved(path) => notify::notify_saved(app, path.as_deref()),
         Effect::NotifyError(message) => notify::notify_error(app, &message),
+        Effect::ReleaseMemory => crate::mem::release_soon(),
     }
 }
 

@@ -32,6 +32,8 @@ pub enum Effect {
     HideOverlay,
     NotifySaved(Option<PathBuf>),
     NotifyError(String),
+    /// Back to idle: hand memory freed by the screenshot back to the system.
+    ReleaseMemory,
 }
 
 #[derive(Debug)]
@@ -59,11 +61,17 @@ impl Controller {
         let (next, effects) = match (self.state, event) {
             (State::Idle, Event::ScreenshotRequested) => (State::Grabbing, vec![StartGrab]),
             (State::Grabbing, Event::GrabFinished(Ok(()))) => (State::Selecting, vec![ShowOverlay]),
-            (State::Grabbing, Event::GrabFinished(Err(m))) => (State::Idle, vec![NotifyError(m)]),
+            (State::Grabbing, Event::GrabFinished(Err(m))) => {
+                (State::Idle, vec![NotifyError(m), ReleaseMemory])
+            }
             (State::Selecting, Event::Capture) => (State::Saving, vec![StartSave, HideOverlay]),
-            (State::Selecting, Event::Cancel) => (State::Idle, vec![HideOverlay]),
-            (State::Saving, Event::SaveFinished(Ok(p))) => (State::Idle, vec![NotifySaved(p)]),
-            (State::Saving, Event::SaveFinished(Err(m))) => (State::Idle, vec![NotifyError(m)]),
+            (State::Selecting, Event::Cancel) => (State::Idle, vec![HideOverlay, ReleaseMemory]),
+            (State::Saving, Event::SaveFinished(Ok(p))) => {
+                (State::Idle, vec![NotifySaved(p), ReleaseMemory])
+            }
+            (State::Saving, Event::SaveFinished(Err(m))) => {
+                (State::Idle, vec![NotifyError(m), ReleaseMemory])
+            }
             (s, _) => (s, vec![]),
         };
         self.state = next;
@@ -119,7 +127,7 @@ mod tests {
         let mut c = grabbing();
         assert_eq!(
             c.handle(Event::GrabFinished(Err("denied".into()))),
-            vec![Effect::NotifyError("denied".into())]
+            vec![Effect::NotifyError("denied".into()), Effect::ReleaseMemory]
         );
         assert_eq!(c.state(), State::Idle);
     }
@@ -137,7 +145,10 @@ mod tests {
     #[test]
     fn cancel_hides() {
         let mut c = selecting();
-        assert_eq!(c.handle(Event::Cancel), vec![Effect::HideOverlay]);
+        assert_eq!(
+            c.handle(Event::Cancel),
+            vec![Effect::HideOverlay, Effect::ReleaseMemory]
+        );
         assert_eq!(c.state(), State::Idle);
     }
 
@@ -147,7 +158,7 @@ mod tests {
         let p = PathBuf::from("/p/Screenshots/S.png");
         assert_eq!(
             c.handle(Event::SaveFinished(Ok(Some(p.clone())))),
-            vec![Effect::NotifySaved(Some(p))]
+            vec![Effect::NotifySaved(Some(p)), Effect::ReleaseMemory]
         );
         assert_eq!(c.state(), State::Idle);
     }
@@ -157,7 +168,10 @@ mod tests {
         let mut c = saving();
         assert_eq!(
             c.handle(Event::SaveFinished(Err("disk full".into()))),
-            vec![Effect::NotifyError("disk full".into())]
+            vec![
+                Effect::NotifyError("disk full".into()),
+                Effect::ReleaseMemory
+            ]
         );
         assert_eq!(c.state(), State::Idle);
     }
