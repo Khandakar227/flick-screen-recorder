@@ -48,6 +48,8 @@ struct AppState {
     share: Option<ScreenShare>,
     recording_mkv: Option<PathBuf>,
     recording_mp4: Option<PathBuf>,
+    /// The finished `.mkv` is being turned into an `.mp4`.
+    finalizing: bool,
     /// The H.264 encoder, probed once.
     encoder: Option<Option<Encoder>>,
 }
@@ -244,13 +246,38 @@ fn run_effect(app: &adw::Application, st: &Shared, effect: Effect) {
             crate::mem::release_soon();
         }
         Effect::StartRecording => start_recording(app, st),
-        Effect::StopRecording => {
-            if let Some(recorder) = st.borrow().recorder.as_ref() {
-                recorder.stop();
-            }
-        }
+        Effect::StopRecording => stop_recording(app, st),
         Effect::NotifyRecorded(path) => notify::notify_recorded(app, &path),
     }
+}
+
+/// Stops the running recording. If there's none any more and no file is being
+/// finished (it never started, or GNOME never answered), report the end so
+/// Flick returns to idle instead of waiting.
+fn stop_recording(app: &adw::Application, st: &Shared) {
+    let (stopped, finalizing) = {
+        let s = st.borrow();
+        if let Some(recorder) = s.recorder.as_ref() {
+            recorder.stop();
+            (true, false)
+        } else {
+            (false, s.finalizing)
+        }
+    };
+    if stopped || finalizing {
+        return;
+    }
+    if let Some(share) = st.borrow_mut().share.take() {
+        glib::MainContext::default().spawn_local(share.close());
+    }
+    let (app, st) = (app.clone(), st.clone());
+    glib::idle_add_local_once(move || {
+        dispatch(
+            &app,
+            &st,
+            Event::RecordingFinished(Err("The recording didn't start.".into())),
+        );
+    });
 }
 
 /// The H.264 encoder, probed once per run.
@@ -313,6 +340,12 @@ async fn begin_recording(
         }
     };
     remember_screen_token(share.token.clone());
+    if st.borrow().controller.state() != State::Starting {
+        // Stopped (or timed out) while GNOME was still answering: undo quietly.
+        share.close().await;
+        let _ = std::fs::remove_file(&mkv);
+        return Ok(());
+    }
     let Some(fd) = share.take_fd() else {
         share.close().await;
         let _ = std::fs::remove_file(&mkv);
@@ -393,13 +426,11 @@ fn finish_recording(app: &adw::Application, st: &Shared, result: Result<PathBuf,
         let message = result
             .err()
             .unwrap_or_else(|| "The recording stopped before it started.".into());
-        dispatch(app, st, Event::RecordingFailed(message));
+        dispatch(app, st, Event::RecordingFinished(Err(message)));
         return;
     }
-    if let Err(e) = &result {
-        // Writing failed mid-recording: stop, then still save what was written.
-        dispatch(app, st, Event::RecordingFailed(e.clone()));
-    }
+    // Save what was written (even after a failure), then report once.
+    st.borrow_mut().finalizing = true;
     let (app, st) = (app.clone(), st.clone());
     glib::MainContext::default().spawn_local(async move {
         let out = mp4.clone();
@@ -417,6 +448,7 @@ fn finish_recording(app: &adw::Application, st: &Shared, result: Result<PathBuf,
             )),
             (Err(e), Err(_)) => Err(e),
         };
+        st.borrow_mut().finalizing = false;
         dispatch(&app, &st, Event::RecordingFinished(finished));
     });
 }

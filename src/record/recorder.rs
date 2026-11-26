@@ -66,6 +66,12 @@ pub enum RecorderEvent {
 
 /// How long `stop` waits for the encoder to flush before closing anyway.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// If no picture arrives this long after starting, the recording fails
+/// instead of waiting forever.
+#[cfg(not(test))]
+pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 /// GNOME sends no frames while the screen is still. After this long without
 /// one, the last frame is sent again so the video keeps its true length.
 const KEEPALIVE: Duration = Duration::from_millis(500);
@@ -295,6 +301,19 @@ impl Recorder {
             .source
             .set_state(gst::State::Playing)
             .map_err(|_| "Couldn't read the screen.".to_string())?;
+        // No picture at all (a stuck stream): fail rather than wait forever.
+        let weak = Rc::downgrade(&inner);
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            glib::timeout_future(FIRST_FRAME_TIMEOUT).await;
+            if let Some(inner) = weak.upgrade() {
+                if !inner.started.get() && !inner.finished.get() {
+                    inner.failure.borrow_mut().get_or_insert_with(|| {
+                        "GNOME didn't send any picture of the screen.".into()
+                    });
+                    stop(&inner);
+                }
+            }
+        });
         // Runs on the caller's main context (the app's, or a test's own).
         let weak = Rc::downgrade(&inner);
         glib::MainContext::ref_thread_default().spawn_local(async move {
@@ -830,6 +849,26 @@ mod tests {
             let s = inspect(out, "matroskademux");
             assert!(s.video.is_some());
             assert!(s.audio.is_none(), "{s:?}");
+        });
+    }
+
+    #[test]
+    fn no_picture_fails_instead_of_waiting() {
+        let source = Source::TestIdleAfter {
+            width: 640,
+            height: 360,
+            frames: 0,
+        };
+        with_source(source, |ctx, _rec, ev, _out| {
+            run_until(ctx, FIRST_FRAME_TIMEOUT + Duration::from_secs(5), || {
+                finished(ev)
+            });
+            let events = ev.borrow();
+            assert!(!events.contains(&RecorderEvent::Started), "{events:?}");
+            assert!(
+                matches!(events.last(), Some(RecorderEvent::Finished(Err(_)))),
+                "{events:?}"
+            );
         });
     }
 }

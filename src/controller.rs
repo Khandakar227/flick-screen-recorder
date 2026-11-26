@@ -95,17 +95,18 @@ impl Controller {
             (Saving, Event::SaveFinished(Err(m))) => (Idle, vec![NotifyError(m), ReleaseMemory]),
             (Starting, Event::RecordingStarted) => (Recording, vec![]),
             (Starting, Event::RecordingFailed(m)) => (Idle, vec![NotifyError(m), ReleaseMemory]),
+            // Print, the record command or GNOME's "Stop sharing" stop a recording,
+            // and also one still starting (an escape hatch if GNOME never answers).
             (
-                Recording,
-                Event::ScreenshotRequested
-                | Event::RecordRequested
-                | Event::StopRequested
-                | Event::RecordingFailed(_),
+                Starting | Recording,
+                Event::ScreenshotRequested | Event::RecordRequested | Event::StopRequested,
             ) => (Stopping, vec![StopRecording]),
-            (Stopping, Event::RecordingFinished(Ok(p))) => {
+            (Recording, Event::RecordingFailed(_)) => (Stopping, vec![StopRecording]),
+            // A finished recording always ends, whichever state it finds.
+            (Starting | Recording | Stopping, Event::RecordingFinished(Ok(p))) => {
                 (Idle, vec![NotifyRecorded(p), ReleaseMemory])
             }
-            (Stopping, Event::RecordingFinished(Err(m))) => {
+            (Starting | Recording | Stopping, Event::RecordingFinished(Err(m))) => {
                 (Idle, vec![NotifyError(m), ReleaseMemory])
             }
             (s, _) => (s, vec![]),
@@ -354,29 +355,62 @@ mod tests {
         assert_eq!(c.state(), State::Stopping);
     }
 
-    #[test]
-    fn print_while_starting_or_stopping_is_ignored() {
+    fn starting() -> Controller {
         let mut c = selecting(Mode::Record);
         c.handle(Event::Capture(Mode::Record));
-        assert_eq!(c.handle(Event::ScreenshotRequested), vec![]);
-        assert_eq!(c.state(), State::Starting);
-        c.handle(Event::RecordingStarted);
+        c
+    }
+
+    #[test]
+    fn stop_while_starting_stops() {
+        for e in [
+            Event::StopRequested,
+            Event::ScreenshotRequested,
+            Event::RecordRequested,
+        ] {
+            let mut c = starting();
+            assert_eq!(c.handle(e.clone()), vec![Effect::StopRecording], "{e:?}");
+            assert_eq!(c.state(), State::Stopping);
+        }
+    }
+
+    #[test]
+    fn recording_finished_from_recording_ends() {
+        let mut c = recording();
+        let p = PathBuf::from("/v/S.mp4");
+        assert_eq!(
+            c.handle(Event::RecordingFinished(Ok(p.clone()))),
+            vec![Effect::NotifyRecorded(p), Effect::ReleaseMemory]
+        );
+        assert_eq!(c.state(), State::Idle);
+    }
+
+    #[test]
+    fn recording_finished_while_starting_ends() {
+        let mut c = starting();
+        assert_eq!(
+            c.handle(Event::RecordingFinished(Err("no picture".into()))),
+            vec![
+                Effect::NotifyError("no picture".into()),
+                Effect::ReleaseMemory
+            ]
+        );
+        assert_eq!(c.state(), State::Idle);
+    }
+
+    #[test]
+    fn print_while_stopping_is_ignored() {
+        let mut c = recording();
         c.handle(Event::ScreenshotRequested);
         assert_eq!(c.handle(Event::ScreenshotRequested), vec![]);
+        assert_eq!(c.handle(Event::RecordRequested), vec![]);
         assert_eq!(c.state(), State::Stopping);
     }
 
     #[test]
-    fn record_key_while_selecting_starting_or_stopping_is_ignored() {
+    fn record_key_while_selecting_is_ignored() {
         let mut c = selecting(Mode::Record);
         assert_eq!(c.handle(Event::RecordRequested), vec![]);
         assert_eq!(c.state(), State::Selecting);
-        c.handle(Event::Capture(Mode::Record));
-        assert_eq!(c.handle(Event::RecordRequested), vec![]);
-        assert_eq!(c.state(), State::Starting);
-        c.handle(Event::RecordingStarted);
-        c.handle(Event::RecordRequested);
-        assert_eq!(c.handle(Event::RecordRequested), vec![]);
-        assert_eq!(c.state(), State::Stopping);
     }
 }
