@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod controller;
 mod geometry;
 mod image;
 mod output;
