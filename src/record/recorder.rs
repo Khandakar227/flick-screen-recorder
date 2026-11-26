@@ -403,6 +403,19 @@ impl Recorder {
     }
 }
 
+/// Points the file element `name` at `path` (as a property, so quotes,
+/// backslashes and spaces in folder names are fine).
+pub fn set_location(pipeline: &gst::Pipeline, name: &str, path: &Path) -> Result<(), String> {
+    let path = path
+        .to_str()
+        .ok_or("The recording's folder name isn't valid text.")?;
+    pipeline
+        .by_name(name)
+        .ok_or("Couldn't set up the recording.")?
+        .set_property("location", path);
+    Ok(())
+}
+
 /// Whether any video, and any sound, reached the file.
 #[derive(Default, Clone)]
 struct Written {
@@ -444,8 +457,9 @@ fn start_encoder(
     let mut lost = Vec::new();
     loop {
         let encode = launch(&encode_with_branches(
-            encoder, stream, crop, out, &branches, aac,
+            encoder, stream, crop, &branches, aac,
         )?)?;
+        set_location(&encode, "file", out)?;
         watch_tracks(&encode, written);
         if encode.set_state(gst::State::Playing).is_ok() {
             let names = branches.into_iter().map(|(n, _)| n).collect();
@@ -689,13 +703,13 @@ mod tests {
 
     /// Decodes `path` and returns (frames, width, height).
     fn decode(path: &Path) -> (u64, i32, i32) {
-        let p = gst::parse::launch(&format!(
-            "filesrc location=\"{}\" ! matroskademux ! h264parse ! avdec_h264 ! fakesink name=sink",
-            path.display()
-        ))
+        let p = gst::parse::launch(
+            "filesrc name=in ! matroskademux ! h264parse ! avdec_h264 ! fakesink name=sink",
+        )
         .unwrap()
         .downcast::<gst::Pipeline>()
         .unwrap();
+        set_location(&p, "in", path).unwrap();
         let count = std::sync::Arc::new(std::sync::Mutex::new((0u64, 0i32, 0i32)));
         let c = count.clone();
         let pad = p.by_name("sink").unwrap().static_pad("sink").unwrap();
@@ -1109,6 +1123,38 @@ mod tests {
                 assert!(s.audio.is_none(), "{s:?}");
             },
         );
+    }
+
+    #[test]
+    fn unusual_folder_names_are_recorded_exactly() {
+        // Quotes and backslashes used to refuse to record or write elsewhere.
+        gst::init().unwrap();
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("Vidéos \"mine\" \\ back");
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = dir.join("Screencast from 2026-11-26 21-00-00.mkv");
+            let events: Events = Rc::new(RefCell::new(Vec::new()));
+            let ev = events.clone();
+            let rec = Recorder::start(
+                Source::Test {
+                    width: 640,
+                    height: 360,
+                },
+                (640, 360),
+                FULL,
+                pick_installed().unwrap(),
+                None,
+                out.clone(),
+                Rc::new(move |e| ev.borrow_mut().push(e)),
+            )
+            .unwrap();
+            record_two_seconds(&ctx, &rec, &events);
+            assert!(finished_into(&events, &out), "{:?}", events.borrow());
+            assert!(decode(&out).0 >= 45);
+        })
+        .unwrap();
     }
 
     #[test]

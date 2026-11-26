@@ -4,20 +4,9 @@
 use super::audio::AudioPlan;
 use super::encoder::Encoder;
 use super::region::Crop;
-use std::path::Path;
 
 /// Frame rate of every recording.
 pub const FPS: u32 = 30;
-
-fn quoted(path: &Path) -> Result<String, String> {
-    let s = path
-        .to_str()
-        .ok_or("The recording path isn't valid text.")?;
-    if s.contains('"') {
-        return Err("The recording path contains a quote character.".into());
-    }
-    Ok(format!("\"{s}\""))
-}
 
 fn quoted_text(s: &str) -> Result<String, String> {
     if s.contains('"') {
@@ -52,14 +41,11 @@ pub fn encode_description(
     enc: Encoder,
     stream: (u32, u32),
     crop: Crop,
-    out: &Path,
     audio: Option<&AudioPlan>,
 ) -> Result<String, String> {
     match audio {
-        Some(plan) => {
-            encode_with_branches(enc, stream, crop, out, &sound_branches(plan)?, plan.encoder)
-        }
-        None => build(enc, stream, crop, out, None),
+        Some(plan) => encode_with_branches(enc, stream, crop, &sound_branches(plan)?, plan.encoder),
+        None => build(enc, stream, crop, None),
     }
 }
 
@@ -91,13 +77,12 @@ pub fn encode_with_branches(
     enc: Encoder,
     stream: (u32, u32),
     crop: Crop,
-    out: &Path,
     branches: &[(String, String)],
     aac: &str,
 ) -> Result<String, String> {
     let sound =
         (!branches.is_empty()).then(|| (branches.iter().map(|(_, d)| d.clone()).collect(), aac));
-    build(enc, stream, crop, out, sound)
+    build(enc, stream, crop, sound)
 }
 
 /// `encode_description` with test tones in place of PipeWire sound (tests only).
@@ -106,16 +91,9 @@ pub fn encode_description_with_test_audio(
     enc: Encoder,
     stream: (u32, u32),
     crop: Crop,
-    out: &Path,
     branches: &[String],
 ) -> Result<String, String> {
-    build(
-        enc,
-        stream,
-        crop,
-        out,
-        Some((branches.to_vec(), "avenc_aac")),
-    )
+    build(enc, stream, crop, Some((branches.to_vec(), "avenc_aac")))
 }
 
 /// A test sound source (tests only).
@@ -168,7 +146,6 @@ fn build(
     enc: Encoder,
     stream: (u32, u32),
     crop: Crop,
-    out: &Path,
     sound: Option<(Vec<String>, &str)>,
 ) -> Result<String, String> {
     let (sw, sh) = stream;
@@ -203,27 +180,23 @@ fn build(
              ! aacparse name=audio-parse ! queue name=audio-out-queue ! mux."
         ));
     }
-    parts.push(format!(
-        "matroskamux name=mux ! filesink location={}",
-        quoted(out)?
-    ));
+    // The file's path is set on `file` as a property, so any folder name works.
+    parts.push("matroskamux name=mux ! filesink name=file".into());
     Ok(parts.join(" "))
 }
 
-/// Repackages the finished `.mkv` as an `.mp4` without re-encoding.
-pub fn remux_description(input: &Path, output: &Path, has_audio: bool) -> Result<String, String> {
-    let (input, output) = (quoted(input)?, quoted(output)?);
-    Ok(if has_audio {
-        format!(
-            "filesrc location={input} ! matroskademux name=demux demux.video_0 ! h264parse ! queue ! mux. \
-             demux.audio_0 ! aacparse ! queue ! mux. mp4mux name=mux faststart=true ! filesink location={output}"
-        )
+/// Repackages the finished `.mkv` (`in`) as an `.mp4` (`out`) without
+/// re-encoding; the caller sets both paths as properties.
+pub fn remux_description(has_audio: bool) -> String {
+    if has_audio {
+        "filesrc name=in ! matroskademux name=demux demux.video_0 ! h264parse ! queue ! mux. \
+         demux.audio_0 ! aacparse ! queue ! mux. mp4mux name=mux faststart=true ! filesink name=out"
+            .into()
     } else {
-        format!(
-            "filesrc location={input} ! matroskademux ! h264parse ! queue ! mux. \
-             mp4mux name=mux faststart=true ! filesink location={output}"
-        )
-    })
+        "filesrc name=in ! matroskademux ! h264parse ! queue ! mux. \
+         mp4mux name=mux faststart=true ! filesink name=out"
+            .into()
+    }
 }
 
 #[cfg(test)]
@@ -233,7 +206,6 @@ mod tests {
     use crate::record::encoder::Encoder;
     use crate::record::region::Crop;
     use gstreamer as gst;
-    use std::path::Path;
 
     const CROP: Crop = Crop {
         x: 320,
@@ -256,30 +228,16 @@ mod tests {
     #[test]
     fn encode_description_va_exact() {
         assert_eq!(
-            encode_description(
-                Encoder::VaLowPower,
-                (1920, 1080),
-                CROP,
-                Path::new("/v/a b.mkv"),
-                None
-            )
-            .unwrap(),
-            format!(r#"{VA_VIDEO} matroskamux name=mux ! filesink location="/v/a b.mkv""#)
+            encode_description(Encoder::VaLowPower, (1920, 1080), CROP, None).unwrap(),
+            format!(r#"{VA_VIDEO} matroskamux name=mux ! filesink name=file"#)
         );
     }
 
     #[test]
     fn encode_description_x264_crops_with_videocrop() {
         assert_eq!(
-            encode_description(
-                Encoder::X264,
-                (1920, 1080),
-                CROP,
-                Path::new("/v/a.mkv"),
-                None
-            )
-            .unwrap(),
-            r#"appsrc name=src is-live=true format=time do-timestamp=true caps="video/x-raw,format=BGRx,width=1920,height=1080,framerate=0/1" ! videocrop left=320 top=180 right=320 bottom=180 ! videoconvert ! video/x-raw,format=I420 ! videorate ! video/x-raw,framerate=30/1 ! x264enc speed-preset=veryfast tune=zerolatency key-int-max=60 ! h264parse ! queue ! mux. matroskamux name=mux ! filesink location="/v/a.mkv""#
+            encode_description(Encoder::X264, (1920, 1080), CROP, None).unwrap(),
+            r#"appsrc name=src is-live=true format=time do-timestamp=true caps="video/x-raw,format=BGRx,width=1920,height=1080,framerate=0/1" ! videocrop left=320 top=180 right=320 bottom=180 ! videoconvert ! video/x-raw,format=I420 ! videorate ! video/x-raw,framerate=30/1 ! x264enc speed-preset=veryfast tune=zerolatency key-int-max=60 ! h264parse ! queue ! mux. matroskamux name=mux ! filesink name=file"#
         );
     }
 
@@ -291,12 +249,11 @@ mod tests {
                 Encoder::VaLowPower,
                 (1920, 1080),
                 CROP,
-                Path::new("/v/a.mkv"),
                 Some(&plan(true, Some(None)))
             )
             .unwrap(),
             format!(
-                r#"{VA_VIDEO} {DESKTOP} {mic} {MIXER} matroskamux name=mux ! filesink location="/v/a.mkv""#
+                r#"{VA_VIDEO} {DESKTOP} {mic} {MIXER} matroskamux name=mux ! filesink name=file"#
             )
         );
     }
@@ -309,67 +266,38 @@ mod tests {
                 Encoder::VaLowPower,
                 (1920, 1080),
                 CROP,
-                Path::new("/v/a.mkv"),
                 Some(&plan(false, Some(Some("alsa_input.builtin"))))
             )
             .unwrap(),
-            format!(
-                r#"{VA_VIDEO} {mic} {MIXER} matroskamux name=mux ! filesink location="/v/a.mkv""#
-            )
+            format!(r#"{VA_VIDEO} {mic} {MIXER} matroskamux name=mux ! filesink name=file"#)
         );
     }
 
     #[test]
     fn encode_description_without_audio_has_no_mixer() {
-        let d = encode_description(
-            Encoder::VaLowPower,
-            (1920, 1080),
-            CROP,
-            Path::new("/v/a.mkv"),
-            None,
-        )
-        .unwrap();
+        let d = encode_description(Encoder::VaLowPower, (1920, 1080), CROP, None).unwrap();
         assert!(!d.contains("audiomixer"));
     }
 
     #[test]
     fn encode_description_rejects_quote_in_target() {
         let p = plan(false, Some(Some("bad\"mic")));
-        assert!(encode_description(
-            Encoder::VaLowPower,
-            (1920, 1080),
-            CROP,
-            Path::new("/v/a.mkv"),
-            Some(&p)
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn encode_description_rejects_quote_in_path() {
-        assert!(encode_description(
-            Encoder::VaLowPower,
-            (1920, 1080),
-            CROP,
-            Path::new("/v/a\"b.mkv"),
-            None
-        )
-        .is_err());
+        assert!(encode_description(Encoder::VaLowPower, (1920, 1080), CROP, Some(&p)).is_err());
     }
 
     #[test]
     fn remux_description_exact() {
         assert_eq!(
-            remux_description(Path::new("/v/a b.mkv"), Path::new("/v/a b.mp4"), false).unwrap(),
-            r#"filesrc location="/v/a b.mkv" ! matroskademux ! h264parse ! queue ! mux. mp4mux name=mux faststart=true ! filesink location="/v/a b.mp4""#
+            remux_description(false),
+            "filesrc name=in ! matroskademux ! h264parse ! queue ! mux. mp4mux name=mux faststart=true ! filesink name=out"
         );
     }
 
     #[test]
     fn remux_with_audio_exact() {
         assert_eq!(
-            remux_description(Path::new("/v/a.mkv"), Path::new("/v/a.mp4"), true).unwrap(),
-            r#"filesrc location="/v/a.mkv" ! matroskademux name=demux demux.video_0 ! h264parse ! queue ! mux. demux.audio_0 ! aacparse ! queue ! mux. mp4mux name=mux faststart=true ! filesink location="/v/a.mp4""#
+            remux_description(true),
+            "filesrc name=in ! matroskademux name=demux demux.video_0 ! h264parse ! queue ! mux. demux.audio_0 ! aacparse ! queue ! mux. mp4mux name=mux faststart=true ! filesink name=out"
         );
     }
 
@@ -396,8 +324,6 @@ mod tests {
     #[test]
     fn descriptions_with_audio_parse() {
         gst::init().unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let mkv = tmp.path().join("a.mkv");
         let full = Crop {
             x: 0,
             y: 0,
@@ -415,11 +341,10 @@ mod tests {
             ),
         ];
         for d in [
-            encode_description(Encoder::X264, (640, 360), full, &mkv, None).unwrap(),
-            encode_description_with_test_audio(Encoder::X264, (640, 360), full, &mkv, &branches)
-                .unwrap(),
-            remux_description(&mkv, &tmp.path().join("a.mp4"), true).unwrap(),
-            remux_description(&mkv, &tmp.path().join("a.mp4"), false).unwrap(),
+            encode_description(Encoder::X264, (640, 360), full, None).unwrap(),
+            encode_description_with_test_audio(Encoder::X264, (640, 360), full, &branches).unwrap(),
+            remux_description(true),
+            remux_description(false),
             test_source_description(640, 360),
         ] {
             assert!(gst::parse::launch(&d).is_ok(), "{d}");
