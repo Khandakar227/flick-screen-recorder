@@ -1,4 +1,5 @@
 mod app;
+mod config;
 mod geometry;
 mod image;
 mod output;
