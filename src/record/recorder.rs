@@ -23,7 +23,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub enum Source {
     ScreenShare {
@@ -38,6 +38,14 @@ pub enum Source {
     },
     /// A moving test pattern plus test tones as sound sources (tests only):
     /// `(name, frequency, fail after this many buffers)`.
+    /// A test pattern that stops sending frames after `frames`, like GNOME
+    /// when nothing on screen changes (tests only).
+    #[cfg(test)]
+    TestIdleAfter {
+        width: u32,
+        height: u32,
+        frames: u32,
+    },
     #[cfg(test)]
     TestWithAudio {
         width: u32,
@@ -58,6 +66,11 @@ pub enum RecorderEvent {
 
 /// How long `stop` waits for the encoder to flush before closing anyway.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// GNOME sends no frames while the screen is still. After this long without
+/// one, the last frame is sent again so the video keeps its true length.
+const KEEPALIVE: Duration = Duration::from_millis(500);
+/// How often the keep-alive check runs.
+const KEEPALIVE_CHECK: Duration = Duration::from_millis(250);
 /// Bus message the bridge posts when the first frame has been pushed.
 const STARTED: &str = "flick-recording-started";
 
@@ -67,12 +80,21 @@ struct Bridge {
     size: (u32, u32),
     crops_with_meta: bool,
     started: bool,
+    /// The last frame pushed, for keep-alive and the final frame at stop.
+    last: Option<gst::Buffer>,
+    last_push: Option<Instant>,
+    /// Tests: ignore frames after this many, like a still screen.
+    #[cfg(test)]
+    idle_after: Option<u32>,
+    #[cfg(test)]
+    seen: u32,
 }
 
 struct Inner {
     source: gst::Pipeline,
     encode: gst::Pipeline,
     appsrc: gst_app::AppSrc,
+    bridge: Arc<Mutex<Bridge>>,
     out: PathBuf,
     on_event: Rc<dyn Fn(RecorderEvent)>,
     started: Cell<bool>,
@@ -143,6 +165,11 @@ impl Recorder {
                 audio_branches.push("mic".to_string());
             }
         }
+        #[cfg(test)]
+        let idle_after = match &source {
+            Source::TestIdleAfter { frames, .. } => Some(*frames),
+            _ => None,
+        };
         let encode_desc = match &source {
             #[cfg(test)]
             Source::TestWithAudio { branches, .. } => {
@@ -161,7 +188,9 @@ impl Recorder {
                 (source_description(fd.as_raw_fd(), node), Some(fd))
             }
             #[cfg(test)]
-            Source::Test { width, height } | Source::TestWithAudio { width, height, .. } => {
+            Source::Test { width, height }
+            | Source::TestWithAudio { width, height, .. }
+            | Source::TestIdleAfter { width, height, .. } => {
                 (test_source_description(width, height), None)
             }
         };
@@ -180,8 +209,15 @@ impl Recorder {
             size: stream,
             crops_with_meta: encoder.crops_with_meta(),
             started: false,
+            last: None,
+            last_push: None,
+            #[cfg(test)]
+            idle_after,
+            #[cfg(test)]
+            seen: 0,
         }));
         let to = appsrc.clone();
+        let keepalive_bridge = bridge.clone();
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
@@ -189,6 +225,13 @@ impl Recorder {
                     let mut buffer = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
                     let first = {
                         let mut b = bridge.lock().map_err(|_| gst::FlowError::Error)?;
+                        #[cfg(test)]
+                        {
+                            b.seen += 1;
+                            if b.idle_after.is_some_and(|n| b.seen > n) {
+                                return Ok(gst::FlowSuccess::Ok);
+                            }
+                        }
                         if let Some(size) = sample.caps().and_then(caps_size) {
                             if size != b.size {
                                 b.crop = rescale_crop(b.crop, b.size, size);
@@ -209,6 +252,8 @@ impl Recorder {
                                 }
                             }
                         }
+                        b.last = Some(buffer.clone());
+                        b.last_push = Some(Instant::now());
                         !std::mem::replace(&mut b.started, true)
                     };
                     to.push_buffer(buffer)?;
@@ -228,6 +273,7 @@ impl Recorder {
             source,
             encode,
             appsrc,
+            bridge: keepalive_bridge,
             out: out_mkv,
             on_event,
             started: Cell::new(false),
@@ -249,6 +295,25 @@ impl Recorder {
             .source
             .set_state(gst::State::Playing)
             .map_err(|_| "Couldn't read the screen.".to_string())?;
+        // Runs on the caller's main context (the app's, or a test's own).
+        let weak = Rc::downgrade(&inner);
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            loop {
+                glib::timeout_future(KEEPALIVE_CHECK).await;
+                let Some(inner) = weak.upgrade() else { break };
+                if inner.stopping.get() || inner.finished.get() {
+                    break;
+                }
+                let stale = inner
+                    .bridge
+                    .lock()
+                    .map(|b| b.last_push.is_some_and(|t| t.elapsed() >= KEEPALIVE))
+                    .unwrap_or(false);
+                if stale {
+                    push_last_again(&inner);
+                }
+            }
+        });
         Ok(Recorder { inner })
     }
 
@@ -368,11 +433,33 @@ fn silence(inner: &Rc<Inner>, branch: &str) {
     }
 }
 
+/// Sends the last frame again, stamped now, so a still screen keeps counting
+/// toward the video's length.
+fn push_last_again(inner: &Inner) {
+    let copy = {
+        let Ok(mut b) = inner.bridge.lock() else {
+            return;
+        };
+        let Some(last) = b.last.as_ref() else { return };
+        let mut copy = last.copy();
+        {
+            let buf = copy.make_mut();
+            buf.set_pts(gst::ClockTime::NONE);
+            buf.set_dts(gst::ClockTime::NONE);
+        }
+        b.last_push = Some(Instant::now());
+        copy
+    };
+    let _ = inner.appsrc.push_buffer(copy);
+}
+
 fn stop(inner: &Rc<Inner>) {
     if inner.stopping.replace(true) || inner.finished.get() {
         return;
     }
     let _ = inner.source.set_state(gst::State::Null);
+    // The video ends when stop was pressed, even if the screen was still.
+    push_last_again(inner);
     let _ = inner.appsrc.end_of_stream();
     // Live sound sources never end on their own; end them so the file can close.
     for branch in &inner.audio_branches {
@@ -383,7 +470,8 @@ fn stop(inner: &Rc<Inner>) {
         }
     }
     let weak = Rc::downgrade(inner);
-    glib::timeout_add_local_once(STOP_TIMEOUT, move || {
+    glib::MainContext::ref_thread_default().spawn_local(async move {
+        glib::timeout_future(STOP_TIMEOUT).await;
         if let Some(inner) = weak.upgrade() {
             finish(&inner);
         }
@@ -468,6 +556,53 @@ mod tests {
     }
 
     /// Starts a test-source recording on a fresh main context and runs `body`.
+    fn with_source(
+        source: Source,
+        body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path),
+    ) {
+        gst::init().unwrap();
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tmp.path().join("rec.mkv");
+            let events: Events = Rc::new(RefCell::new(Vec::new()));
+            let ev = events.clone();
+            let rec = Recorder::start(
+                source,
+                (640, 360),
+                FULL,
+                pick_installed().unwrap(),
+                None,
+                out.clone(),
+                Rc::new(move |e| ev.borrow_mut().push(e)),
+            )
+            .unwrap();
+            body(&ctx, &rec, &events, &out);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn still_screen_at_the_end_is_kept() {
+        // GNOME sends no frames while nothing on screen changes.
+        let source = Source::TestIdleAfter {
+            width: 640,
+            height: 360,
+            frames: 15,
+        };
+        with_source(source, |ctx, rec, ev, out| {
+            run_until(ctx, Duration::from_millis(2500), || false);
+            rec.stop();
+            run_until(ctx, Duration::from_secs(10), || finished(ev));
+            let video = inspect(out, "matroskademux").video.unwrap();
+            assert!(
+                video.span() >= gst::ClockTime::from_mseconds(2200),
+                "video lasts {}",
+                video.span()
+            );
+        });
+    }
+
     fn with_recording(
         crop: Crop,
         body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path),
