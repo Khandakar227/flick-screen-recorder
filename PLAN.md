@@ -156,7 +156,7 @@ Pressing Print dims the screen and shows the panel at the bottom of the primary 
 ```
 
 - Match GNOME Shell's layout, sizes, colours, animation and behaviour by observation. Its `js/ui/screenshot.js` can be extracted from the installed `libshell-14.so` resource and read as a **reference only**; nothing is copied until the licence is decided.
-- **⚙** opens Settings. **🎤▾** lists the mics (or Off). **🔊▾** turns desktop sound on or off; it follows the default output.
+- **⚙** opens Settings. **🎤▾**: the toggle turns the mic on or off, and ▾ picks which mic ("Default microphone" follows GNOME's default input). **🔊** turns desktop sound on or off; it always follows the default output, so it has no menu (my call, 2026-11-26). First-time defaults: desktop sound on, mic off; both remembered.
 - **✨▾** has Effects on/off, Zoom (Off / 1.25× / 1.5× / 2×), Cursor size (1× / 1.5× / 2×) and Click highlights on/off. If the add-on isn't active, it shows a one-line hint.
 
 **Keys**
