@@ -7,11 +7,9 @@
 
 use super::audio::AudioPlan;
 use super::encoder::Encoder;
-use super::pipeline::{encode_description, source_description};
+use super::pipeline::{encode_with_branches, sound_branches, source_description};
 #[cfg(test)]
-use super::pipeline::{
-    encode_description_with_test_audio, test_audio_branch, test_source_description,
-};
+use super::pipeline::{test_audio_branch, test_source_description, TestTone};
 use super::region::{rescale_crop, Crop};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -20,8 +18,9 @@ use gstreamer_video as gst_video;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,8 +35,6 @@ pub enum Source {
         width: u32,
         height: u32,
     },
-    /// A moving test pattern plus test tones as sound sources (tests only):
-    /// `(name, frequency, fail after this many buffers)`.
     /// A test pattern that stops sending frames after `frames`, like GNOME
     /// when nothing on screen changes (tests only).
     #[cfg(test)]
@@ -46,11 +43,14 @@ pub enum Source {
         height: u32,
         frames: u32,
     },
+    /// A moving test pattern plus test sound sources, by branch name; with
+    /// `no_picture`, the pattern never sends a frame (tests only).
     #[cfg(test)]
     TestWithAudio {
         width: u32,
         height: u32,
-        branches: Vec<(String, u32, Option<u32>)>,
+        branches: Vec<(String, TestTone)>,
+        no_picture: bool,
     },
 }
 
@@ -60,8 +60,22 @@ pub enum RecorderEvent {
     Started,
     /// The screen share ended on its own (e.g. GNOME's "Stop sharing").
     SourceEnded,
-    /// The `.mkv` is closed; `Err` if writing failed (the file keeps what was written).
-    Finished(Result<PathBuf, String>),
+    /// The recording is over.
+    Finished(Finished),
+}
+
+/// How a recording ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Finished {
+    /// The closed `.mkv`, or `None` when no picture was recorded (the empty
+    /// file is deleted).
+    pub file: Option<PathBuf>,
+    /// The file has a sound track.
+    pub has_audio: bool,
+    /// Why the recording ended early, if it did (the file keeps what was written).
+    pub error: Option<String>,
+    /// Sound sources that couldn't start and were left out (`desktop`, `mic`).
+    pub lost_sound: Vec<String>,
 }
 
 /// How long `stop` waits for the encoder to flush before closing anyway.
@@ -119,6 +133,10 @@ struct Inner {
     audio_branches: Vec<String>,
     /// Branches whose device failed and were ended early.
     silenced: RefCell<Vec<String>>,
+    /// Branches that couldn't start and were left out.
+    lost_sound: Vec<String>,
+    /// What reached the file.
+    written: Written,
     /// The PipeWire connection; closed once the recording is finished.
     fd: RefCell<Option<OwnedFd>>,
     watches: RefCell<Vec<gst::bus::BusWatchGuard>>,
@@ -169,33 +187,31 @@ impl Recorder {
         out_mkv: PathBuf,
         on_event: Rc<dyn Fn(RecorderEvent)>,
     ) -> Result<Recorder, String> {
-        let mut audio_branches = Vec::new();
-        if let Some(plan) = &audio {
-            if plan.desktop {
-                audio_branches.push("desktop".to_string());
-            }
-            if plan.mic.is_some() {
-                audio_branches.push("mic".to_string());
-            }
-        }
         #[cfg(test)]
         let idle_after = match &source {
             Source::TestIdleAfter { frames, .. } => Some(*frames),
+            Source::TestWithAudio {
+                no_picture: true, ..
+            } => Some(0),
             _ => None,
         };
-        let encode_desc = match &source {
+        let (branches, aac) = match &source {
             #[cfg(test)]
-            Source::TestWithAudio { branches, .. } => {
-                audio_branches = branches.iter().map(|(n, _, _)| n.clone()).collect();
-                let b: Vec<String> = branches
+            Source::TestWithAudio { branches, .. } => (
+                branches
                     .iter()
-                    .map(|(n, f, e)| test_audio_branch(n, *f, *e))
-                    .collect();
-                encode_description_with_test_audio(encoder, stream, crop, &out_mkv, &b)?
-            }
-            _ => encode_description(encoder, stream, crop, &out_mkv, audio.as_ref())?,
+                    .map(|(n, tone)| (n.clone(), test_audio_branch(n, *tone)))
+                    .collect(),
+                "avenc_aac",
+            ),
+            _ => match &audio {
+                Some(plan) => (sound_branches(plan)?, plan.encoder),
+                None => (Vec::new(), ""),
+            },
         };
-        let encode = launch(&encode_desc)?;
+        let written = Written::default();
+        let (encode, audio_branches, lost_sound) =
+            start_encoder(encoder, stream, crop, &out_mkv, branches, aac, &written)?;
         let (source_desc, fd) = match source {
             Source::ScreenShare { fd, node } => {
                 (source_description(fd.as_raw_fd(), node), Some(fd))
@@ -308,14 +324,12 @@ impl Recorder {
             failure: RefCell::new(None),
             audio_branches,
             silenced: RefCell::new(Vec::new()),
+            lost_sound,
+            written,
             fd: RefCell::new(fd),
             watches: RefCell::new(Vec::new()),
         });
         watch_buses(&inner)?;
-        inner
-            .encode
-            .set_state(gst::State::Playing)
-            .map_err(|_| "Couldn't start the encoder.".to_string())?;
         inner
             .source
             .set_state(gst::State::Playing)
@@ -386,6 +400,85 @@ impl Recorder {
     pub fn kill_for_test(&self) {
         let _ = self.inner.source.set_state(gst::State::Null);
         let _ = self.inner.encode.set_state(gst::State::Null);
+    }
+}
+
+/// Whether any video, and any sound, reached the file.
+#[derive(Default, Clone)]
+struct Written {
+    video: Arc<AtomicBool>,
+    audio: Arc<AtomicBool>,
+}
+
+/// Notes the first buffer of each track arriving at the muxer.
+fn watch_tracks(encode: &gst::Pipeline, written: &Written) {
+    let Some(mux) = encode.by_name("mux") else {
+        return;
+    };
+    for pad in mux.sink_pads() {
+        let flag = match pad.name() {
+            n if n.starts_with("video") => written.video.clone(),
+            n if n.starts_with("audio") => written.audio.clone(),
+            _ => continue,
+        };
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            flag.store(true, Ordering::Relaxed);
+            gst::PadProbeReturn::Remove
+        });
+    }
+}
+
+/// Starts the encoder pipeline. A sound source that can't start (no such
+/// device, nothing to link to) is left out and the pipeline built again
+/// without it, so the picture is never lost to a sound problem. Returns the
+/// pipeline, the sound branches in it and the ones left out.
+fn start_encoder(
+    encoder: Encoder,
+    stream: (u32, u32),
+    crop: Crop,
+    out: &Path,
+    mut branches: Vec<(String, String)>,
+    aac: &str,
+    written: &Written,
+) -> Result<(gst::Pipeline, Vec<String>, Vec<String>), String> {
+    let mut lost = Vec::new();
+    loop {
+        let encode = launch(&encode_with_branches(
+            encoder, stream, crop, out, &branches, aac,
+        )?)?;
+        watch_tracks(&encode, written);
+        if encode.set_state(gst::State::Playing).is_ok() {
+            let names = branches.into_iter().map(|(n, _)| n).collect();
+            return Ok((encode, names, lost));
+        }
+        let names: Vec<String> = branches.iter().map(|(n, _)| n.clone()).collect();
+        let mut failed = Vec::new();
+        let mut other_error = false;
+        if let Some(bus) = encode.bus() {
+            while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                match msg
+                    .src()
+                    .and_then(|src| audio_branch_of(&names, src.name().as_str()))
+                {
+                    Some(branch) if !failed.contains(&branch) => failed.push(branch),
+                    Some(_) => {}
+                    None => other_error = true,
+                }
+            }
+        }
+        let _ = encode.set_state(gst::State::Null);
+        if failed.is_empty() {
+            if other_error || branches.is_empty() {
+                return Err("Couldn't start the encoder.".into());
+            }
+            // Nothing says which source failed: record without sound.
+            failed = names;
+        }
+        for branch in &failed {
+            eprintln!("flick: the {branch} sound source couldn't start; recording without it");
+        }
+        branches.retain(|(n, _)| !failed.contains(n));
+        lost.extend(failed);
     }
 }
 
@@ -537,11 +630,24 @@ fn finish(inner: &Rc<Inner>) {
     let _ = inner.source.set_state(gst::State::Null);
     let _ = inner.encode.set_state(gst::State::Null);
     inner.fd.borrow_mut().take();
-    let result = match inner.failure.borrow().clone() {
-        Some(message) => Err(format!("The recording stopped: {message}")),
-        None => Ok(inner.out.clone()),
+    let error = inner
+        .failure
+        .borrow()
+        .clone()
+        .map(|message| format!("The recording stopped: {message}"));
+    // No picture at all: there's nothing worth keeping.
+    let file = if inner.written.video.load(Ordering::Relaxed) {
+        Some(inner.out.clone())
+    } else {
+        let _ = std::fs::remove_file(&inner.out);
+        None
     };
-    (inner.on_event)(RecorderEvent::Finished(result));
+    (inner.on_event)(RecorderEvent::Finished(Finished {
+        file,
+        has_audio: inner.written.audio.load(Ordering::Relaxed),
+        error,
+        lost_sound: inner.lost_sound.clone(),
+    }));
 }
 
 #[cfg(test)]
@@ -571,6 +677,14 @@ mod tests {
         ev.borrow()
             .iter()
             .any(|e| matches!(e, RecorderEvent::Finished(_)))
+    }
+
+    /// The recording finished cleanly into `out`.
+    fn finished_into(ev: &Events, out: &Path) -> bool {
+        matches!(
+            ev.borrow().last(),
+            Some(RecorderEvent::Finished(f)) if f.file.as_deref() == Some(out) && f.error.is_none()
+        )
     }
 
     /// Decodes `path` and returns (frames, width, height).
@@ -698,10 +812,7 @@ mod tests {
             assert_eq!(ev.borrow().first(), Some(&RecorderEvent::Started));
             rec.stop();
             run_until(ctx, Duration::from_secs(10), || finished(ev));
-            assert_eq!(
-                ev.borrow().last(),
-                Some(&RecorderEvent::Finished(Ok(out.to_path_buf())))
-            );
+            assert!(finished_into(ev, out), "{:?}", ev.borrow());
             let (frames, w, h) = decode(out);
             assert!(frames >= 45, "only {frames} frames");
             assert_eq!((w, h), (640, 360));
@@ -735,11 +846,8 @@ mod tests {
             run_until(ctx, Duration::from_secs(10), || finished(ev));
             let events = ev.borrow();
             assert!(events.contains(&RecorderEvent::SourceEnded), "{events:?}");
-            assert_eq!(
-                events.last(),
-                Some(&RecorderEvent::Finished(Ok(out.to_path_buf())))
-            );
             drop(events);
+            assert!(finished_into(ev, out), "{:?}", ev.borrow());
             assert!(decode(out).0 >= 15);
         });
     }
@@ -771,7 +879,15 @@ mod tests {
     }
 
     fn with_audio_recording(
-        branches: Vec<(&str, u32, Option<u32>)>,
+        branches: Vec<(&str, TestTone)>,
+        body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path),
+    ) {
+        with_audio_source(branches, false, body);
+    }
+
+    fn with_audio_source(
+        branches: Vec<(&str, TestTone)>,
+        no_picture: bool,
         body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path),
     ) {
         gst::init().unwrap();
@@ -787,8 +903,9 @@ mod tests {
                     height: 360,
                     branches: branches
                         .into_iter()
-                        .map(|(n, f, e)| (n.to_string(), f, e))
+                        .map(|(n, tone)| (n.to_string(), tone))
                         .collect(),
+                    no_picture,
                 },
                 (640, 360),
                 FULL,
@@ -812,13 +929,13 @@ mod tests {
     #[test]
     fn records_with_two_audio_sources() {
         with_audio_recording(
-            vec![("desktop", 440, None), ("mic", 880, None)],
+            vec![
+                ("desktop", TestTone::Tone(440)),
+                ("mic", TestTone::Tone(880)),
+            ],
             |ctx, rec, ev, out| {
                 record_two_seconds(ctx, rec, ev);
-                assert_eq!(
-                    ev.borrow().last(),
-                    Some(&RecorderEvent::Finished(Ok(out.to_path_buf())))
-                );
+                assert!(finished_into(ev, out), "{:?}", ev.borrow());
                 let s = inspect(out, "matroskademux");
                 assert!(s.video.as_ref().unwrap().buffers >= 45, "{s:?}");
                 assert!(
@@ -831,28 +948,37 @@ mod tests {
 
     #[test]
     fn av_start_times_align() {
-        with_audio_recording(vec![("desktop", 440, None)], |ctx, rec, ev, out| {
-            record_two_seconds(ctx, rec, ev);
-            let s = inspect(out, "matroskademux");
-            let v = s.video.unwrap().first_pts.unwrap().nseconds() as i64;
-            let a = s.audio.unwrap().first_pts.unwrap().nseconds() as i64;
-            assert!(
-                (v - a).abs() <= 50_000_000,
-                "video starts {v} ns, audio {a} ns"
-            );
-        });
+        with_audio_recording(
+            vec![("desktop", TestTone::Tone(440))],
+            |ctx, rec, ev, out| {
+                record_two_seconds(ctx, rec, ev);
+                let s = inspect(out, "matroskademux");
+                let v = s.video.unwrap().first_pts.unwrap().nseconds() as i64;
+                let a = s.audio.unwrap().first_pts.unwrap().nseconds() as i64;
+                assert!(
+                    (v - a).abs() <= 50_000_000,
+                    "video starts {v} ns, audio {a} ns"
+                );
+            },
+        );
     }
 
     #[test]
     fn audio_branch_error_keeps_recording() {
         with_audio_recording(
-            vec![("desktop", 440, None), ("mic", 880, Some(20))],
+            vec![
+                ("desktop", TestTone::Tone(440)),
+                (
+                    "mic",
+                    TestTone::FailsAfter {
+                        freq: 880,
+                        buffers: 20,
+                    },
+                ),
+            ],
             |ctx, rec, ev, out| {
                 record_two_seconds(ctx, rec, ev);
-                assert_eq!(
-                    ev.borrow().last(),
-                    Some(&RecorderEvent::Finished(Ok(out.to_path_buf())))
-                );
+                assert!(finished_into(ev, out), "{:?}", ev.borrow());
                 let s = inspect(out, "matroskademux");
                 assert!(s.video.as_ref().unwrap().buffers >= 45, "{s:?}");
                 assert!(s.audio.is_some(), "{s:?}");
@@ -862,23 +988,27 @@ mod tests {
 
     #[test]
     fn stop_with_audio_is_prompt() {
-        with_audio_recording(vec![("desktop", 440, None)], |ctx, rec, ev, _out| {
-            run_until(ctx, Duration::from_secs(1), || false);
-            let t = Instant::now();
-            rec.stop();
-            run_until(ctx, Duration::from_secs(10), || finished(ev));
-            assert!(
-                t.elapsed() < Duration::from_secs(2),
-                "stop took {:?}",
-                t.elapsed()
-            );
-        });
+        with_audio_recording(
+            vec![("desktop", TestTone::Tone(440))],
+            |ctx, rec, ev, _out| {
+                run_until(ctx, Duration::from_secs(1), || false);
+                let t = Instant::now();
+                rec.stop();
+                run_until(ctx, Duration::from_secs(10), || finished(ev));
+                assert!(
+                    t.elapsed() < Duration::from_secs(2),
+                    "stop took {:?}",
+                    t.elapsed()
+                );
+            },
+        );
     }
 
     #[test]
     fn records_without_audio() {
         with_recording(FULL, |ctx, rec, ev, out| {
             record_two_seconds(ctx, rec, ev);
+            assert!(!last_finished(ev).has_audio);
             let s = inspect(out, "matroskademux");
             assert!(s.video.is_some());
             assert!(s.audio.is_none(), "{s:?}");
@@ -892,17 +1022,93 @@ mod tests {
             height: 360,
             frames: 0,
         };
-        with_source(source, |ctx, _rec, ev, _out| {
+        with_source(source, |ctx, _rec, ev, out| {
             run_until(ctx, FIRST_FRAME_TIMEOUT + Duration::from_secs(5), || {
                 finished(ev)
             });
             let events = ev.borrow();
             assert!(!events.contains(&RecorderEvent::Started), "{events:?}");
             assert!(
-                matches!(events.last(), Some(RecorderEvent::Finished(Err(_)))),
+                matches!(events.last(), Some(RecorderEvent::Finished(f)) if f.error.is_some()),
                 "{events:?}"
             );
+            drop(events);
+            assert_eq!(last_finished(ev).file, None);
+            assert!(!out.exists(), "the empty file is left behind");
         });
+    }
+
+    fn last_finished(ev: &Events) -> Finished {
+        match ev.borrow().last() {
+            Some(RecorderEvent::Finished(f)) => f.clone(),
+            other => panic!("not finished: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stop_before_first_frame_discards_file() {
+        // Print (or GNOME's Stop sharing) right after starting, with sound on.
+        with_audio_source(
+            vec![("desktop", TestTone::Tone(440))],
+            true,
+            |ctx, rec, ev, out| {
+                run_until(ctx, Duration::from_millis(300), || false);
+                let t = Instant::now();
+                rec.stop();
+                run_until(ctx, Duration::from_secs(10), || finished(ev));
+                assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+                let f = last_finished(ev);
+                assert_eq!(f.file, None, "{f:?}");
+                assert_eq!(f.error, None, "{f:?}");
+                assert!(!out.exists(), "the empty file is left behind");
+            },
+        );
+    }
+
+    #[test]
+    fn sound_source_that_cannot_start_is_left_out() {
+        // A missing mic must not cost the video or the desktop sound.
+        with_audio_recording(
+            vec![
+                ("desktop", TestTone::Tone(440)),
+                ("mic", TestTone::CantStart),
+            ],
+            |ctx, rec, ev, out| {
+                record_two_seconds(ctx, rec, ev);
+                let f = last_finished(ev);
+                assert_eq!(f.file.as_deref(), Some(out), "{f:?}");
+                assert_eq!(f.error, None, "{f:?}");
+                assert!(f.has_audio, "{f:?}");
+                assert_eq!(f.lost_sound, vec!["mic".to_string()]);
+                let s = inspect(out, "matroskademux");
+                assert!(s.video.as_ref().unwrap().buffers >= 45, "{s:?}");
+                assert!(
+                    s.audio.as_ref().unwrap().span() >= gst::ClockTime::from_mseconds(1800),
+                    "{s:?}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn recording_goes_on_when_no_sound_source_can_start() {
+        with_audio_recording(
+            vec![
+                ("desktop", TestTone::CantStart),
+                ("mic", TestTone::CantStart),
+            ],
+            |ctx, rec, ev, out| {
+                record_two_seconds(ctx, rec, ev);
+                let f = last_finished(ev);
+                assert_eq!(f.file.as_deref(), Some(out), "{f:?}");
+                assert_eq!(f.error, None, "{f:?}");
+                assert!(!f.has_audio, "{f:?}");
+                assert_eq!(f.lost_sound, vec!["desktop".to_string(), "mic".to_string()]);
+                let s = inspect(out, "matroskademux");
+                assert!(s.video.as_ref().unwrap().buffers >= 45, "{s:?}");
+                assert!(s.audio.is_none(), "{s:?}");
+            },
+        );
     }
 
     #[test]

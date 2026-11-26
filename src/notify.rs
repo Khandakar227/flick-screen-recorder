@@ -18,18 +18,28 @@ pub fn notify_saved(app: &adw::Application, path: Option<&Path>) {
     app.send_notification(Some(ID), &n);
 }
 
-/// The "Screencast recorded" text; says so when sound was wanted but couldn't be encoded.
-pub fn recorded_body(no_sound: bool) -> &'static str {
-    if no_sound {
-        "Click here to view the video. Recorded without sound: no AAC encoder is installed."
+/// The "Screencast recorded" text. Says so when sound was wanted but no AAC
+/// encoder is installed, or when sound sources (`desktop`, `mic`) were lost.
+pub fn recorded_body(no_encoder: bool, lost: &[String]) -> String {
+    let lost_one = |name: &str| lost.iter().any(|l| l == name);
+    let note = if no_encoder {
+        " Recorded without sound: no AAC encoder is installed."
     } else {
-        "Click here to view the video."
-    }
+        match (lost_one("desktop"), lost_one("mic")) {
+            (true, true) => {
+                " Recorded without sound: neither desktop sound nor the microphone could be opened."
+            }
+            (false, true) => " Recorded without the microphone: it couldn't be opened.",
+            (true, false) => " Recorded without desktop sound: it couldn't be captured.",
+            (false, false) => "",
+        }
+    };
+    format!("Click here to view the video.{note}")
 }
 
-pub fn notify_recorded(app: &adw::Application, path: &Path, no_sound: bool) {
+pub fn notify_recorded(app: &adw::Application, path: &Path, no_encoder: bool, lost: &[String]) {
     let n = gio::Notification::new("Screencast recorded");
-    n.set_body(Some(recorded_body(no_sound)));
+    n.set_body(Some(&recorded_body(no_encoder, lost)));
     let target = path.to_string_lossy().to_variant();
     n.set_default_action_and_target_value("app.open-file", Some(&target));
     n.add_button_with_target_value("Show in Files", "app.show-in-files", Some(&target));
@@ -103,10 +113,28 @@ mod tests {
 
     #[test]
     fn recorded_body_mentions_missing_encoder() {
-        assert_eq!(recorded_body(false), "Click here to view the video.");
+        assert_eq!(recorded_body(false, &[]), "Click here to view the video.");
         assert_eq!(
-            recorded_body(true),
+            recorded_body(true, &[]),
             "Click here to view the video. Recorded without sound: no AAC encoder is installed."
+        );
+    }
+
+    #[test]
+    fn recorded_body_says_which_sound_was_lost() {
+        let lost = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            recorded_body(false, &lost(&["mic"])),
+            "Click here to view the video. Recorded without the microphone: it couldn't be opened."
+        );
+        assert_eq!(
+            recorded_body(false, &lost(&["desktop"])),
+            "Click here to view the video. Recorded without desktop sound: it couldn't be captured."
+        );
+        assert_eq!(
+            recorded_body(false, &lost(&["desktop", "mic"])),
+            "Click here to view the video. Recorded without sound: neither desktop sound nor the \
+             microphone could be opened."
         );
     }
 }

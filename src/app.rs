@@ -8,7 +8,7 @@ use crate::portal::{self, ScreenShare};
 use crate::record::audio::{self, AudioChoice, MicChoice};
 use crate::record::encoder::{pick_installed, Encoder};
 use crate::record::finalize::remux;
-use crate::record::recorder::{Recorder, RecorderEvent, Source as RecordSource};
+use crate::record::recorder::{Finished, Recorder, RecorderEvent, Source as RecordSource};
 use crate::record::region::crop_for;
 use crate::selection;
 use crate::shortcuts::{self, GioKeySettings, TAKEN};
@@ -21,7 +21,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const APP_ID: &str = "io.github.flick.Flick";
+pub // Linux signal numbers (glib takes plain integers).
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+const APP_ID: &str = "io.github.flick.Flick";
 
 /// How long after the overlay closes the recording's screen share starts.
 /// GNOME fades a closing window out over 150 ms; the first frame must come
@@ -59,10 +63,10 @@ struct AppState {
     record_pointer: bool,
     /// Sound as chosen for the recording being started.
     record_audio: Option<AudioChoice>,
-    /// The recording has a sound track (so the MP4 gets one too).
-    recording_has_audio: bool,
     /// Sound was wanted but no AAC encoder is installed.
     recording_no_sound: bool,
+    /// Sound sources that couldn't be recorded (`desktop`, `mic`).
+    recording_lost_sound: Vec<String>,
     /// The welcome window is open.
     first_run_open: bool,
     /// A recording is being started, running or finished (for error wording).
@@ -75,6 +79,8 @@ struct AppState {
     finalizing: bool,
     /// The H.264 encoder, probed once.
     encoder: Option<Option<Encoder>>,
+    /// GNOME is asked to hold off logout while a recording is open.
+    logout_inhibit: Option<u32>,
 }
 
 type Shared = Rc<RefCell<AppState>>;
@@ -120,6 +126,14 @@ fn on_startup(app: &adw::Application, st: &Shared) {
     // Keep running with no windows; `--quit` ends the process.
     std::mem::forget(app.hold());
     notify::register_actions(app);
+    // Logout, `kill`, Ctrl+C: finish a recording (or a save) before quitting.
+    for signal in [SIGHUP, SIGINT, SIGTERM] {
+        let (app, st) = (app.clone(), st.clone());
+        glib::unix_signal_add_local(signal, move || {
+            dispatch(&app, &st, Event::QuitRequested);
+            glib::ControlFlow::Continue
+        });
+    }
     if let Err(e) = gstreamer::init() {
         eprintln!("flick: GStreamer failed to start: {e}");
     }
@@ -151,7 +165,8 @@ fn handle_command_line(
     st.borrow_mut().config = config::load(&config::config_path());
     let opts = cmd.options_dict();
     if opts.contains("quit") {
-        app.quit();
+        // Finishes a recording or a save first.
+        dispatch(app, st, Event::QuitRequested);
     } else if opts.contains("background") {
         // Nothing to do: the primary instance is now running.
     } else if opts.contains("restore-shortcuts") {
@@ -247,9 +262,42 @@ fn restore_shortcuts(cmd: &gio::ApplicationCommandLine, st: &Shared) {
     cmd.print_literal("Restored GNOME's Print key.\n");
 }
 
+/// Whether to hold off logout (`Some(true)`), stop holding it (`Some(false)`),
+/// or leave it as it is, after the controller moved from `before` to `after`.
+/// A recording holds logout from start to finish, so its file is never lost.
+fn logout_hold(before: State, after: State) -> Option<bool> {
+    let recording = |s| matches!(s, State::Starting | State::Recording | State::Stopping);
+    match (recording(before), recording(after)) {
+        (false, true) => Some(true),
+        (true, false) => Some(false),
+        _ => None,
+    }
+}
+
 /// Feeds one event to the controller and carries out the resulting effects.
 fn dispatch(app: &adw::Application, st: &Shared, event: Event) {
-    let effects = st.borrow_mut().controller.handle(event);
+    let (before, after, effects) = {
+        let mut s = st.borrow_mut();
+        let before = s.controller.state();
+        let effects = s.controller.handle(event);
+        (before, s.controller.state(), effects)
+    };
+    match logout_hold(before, after) {
+        Some(true) => {
+            let cookie = app.inhibit(
+                None::<&gtk::Window>,
+                gtk::ApplicationInhibitFlags::LOGOUT,
+                Some("Recording the screen"),
+            );
+            st.borrow_mut().logout_inhibit = Some(cookie);
+        }
+        Some(false) => {
+            if let Some(cookie) = st.borrow_mut().logout_inhibit.take() {
+                app.uninhibit(cookie);
+            }
+        }
+        None => {}
+    }
     for effect in effects {
         run_effect(app, st, effect);
     }
@@ -275,9 +323,13 @@ fn run_effect(app: &adw::Application, st: &Shared, effect: Effect) {
         }
         Effect::StartRecording => start_recording(app, st),
         Effect::StopRecording => stop_recording(app, st),
+        Effect::Quit => app.quit(),
         Effect::NotifyRecorded(path) => {
-            let no_sound = st.borrow().recording_no_sound;
-            notify::notify_recorded(app, &path, no_sound);
+            let (no_sound, lost) = {
+                let s = st.borrow();
+                (s.recording_no_sound, s.recording_lost_sound.clone())
+            };
+            notify::notify_recorded(app, &path, no_sound, &lost);
         }
     }
 }
@@ -301,14 +353,9 @@ fn stop_recording(app: &adw::Application, st: &Shared) {
     if let Some(share) = st.borrow_mut().share.take() {
         glib::MainContext::default().spawn_local(share.close());
     }
+    // Stopped before anything started (or GNOME never answered): nothing to report.
     let (app, st) = (app.clone(), st.clone());
-    glib::idle_add_local_once(move || {
-        dispatch(
-            &app,
-            &st,
-            Event::RecordingFinished(Err("The recording didn't start.".into())),
-        );
-    });
+    glib::idle_add_local_once(move || dispatch(&app, &st, Event::RecordingCancelled));
 }
 
 /// The H.264 encoder, probed once per run.
@@ -351,6 +398,10 @@ async fn begin_recording(
     pointer: bool,
     audio: Option<AudioChoice>,
 ) -> Result<(), String> {
+    if st.borrow().controller.state() != State::Starting {
+        // Stopped during the start delay: don't open a screen share at all.
+        return Ok(());
+    }
     let (Some(stream), Some(layout), Some(target)) = (stream, layout, target) else {
         return Err("Nothing to record.".into());
     };
@@ -371,8 +422,8 @@ async fn begin_recording(
     };
     {
         let mut s = st.borrow_mut();
-        s.recording_has_audio = sound.is_some();
         s.recording_no_sound = wants_sound && sound.is_none();
+        s.recording_lost_sound.clear();
     }
     let crop = crop_for(&target, &layout, stream.0, stream.1);
     let videos = glib::user_special_dir(glib::UserDirectory::Videos);
@@ -453,46 +504,45 @@ fn on_recorder_event(app: &adw::Application, st: &Shared, event: RecorderEvent) 
             dispatch(app, st, Event::RecordingStarted);
         }
         RecorderEvent::SourceEnded => dispatch(app, st, Event::StopRequested),
-        RecorderEvent::Finished(result) => finish_recording(app, st, result),
+        RecorderEvent::Finished(finished) => finish_recording(app, st, finished),
     }
 }
 
-/// The `.mkv` is closed: end the screen share, turn the file into an `.mp4`,
-/// and tell the controller.
-fn finish_recording(app: &adw::Application, st: &Shared, result: Result<PathBuf, String>) {
-    let (recorder, share, mkv, mp4, state) = {
+/// The recording is over: end the screen share, turn the `.mkv` into an
+/// `.mp4`, and tell the controller.
+fn finish_recording(app: &adw::Application, st: &Shared, finished: Finished) {
+    let (recorder, share, mp4) = {
         let mut s = st.borrow_mut();
-        (
-            s.recorder.take(),
-            s.share.take(),
-            s.recording_mkv.take(),
-            s.recording_mp4.take(),
-            s.controller.state(),
-        )
+        s.recording_mkv.take();
+        (s.recorder.take(), s.share.take(), s.recording_mp4.take())
     };
     // This runs inside the recorder's own bus watch: drop it afterwards.
     glib::idle_add_local_once(move || drop(recorder));
     if let Some(share) = share {
         glib::MainContext::default().spawn_local(share.close());
     }
-    let (Some(mkv), Some(mp4)) = (mkv, mp4) else {
+    let Some(mp4) = mp4 else { return };
+    let Finished {
+        file,
+        has_audio,
+        error,
+        lost_sound,
+    } = finished;
+    let Some(mkv) = file else {
+        // No picture was recorded, so there's no file: a stop is just a cancel.
+        let event = match error {
+            Some(message) => Event::RecordingFinished(Err(message)),
+            None => Event::RecordingCancelled,
+        };
+        dispatch(app, st, event);
         return;
     };
-    if state == State::Starting {
-        // Ended before the first frame: nothing worth keeping.
-        let _ = std::fs::remove_file(&mkv);
-        let message = result
-            .err()
-            .unwrap_or_else(|| "The recording stopped before it started.".into());
-        dispatch(app, st, Event::RecordingFinished(Err(message)));
-        return;
-    }
     // Save what was written (even after a failure), then report once.
-    let has_audio = {
+    {
         let mut s = st.borrow_mut();
         s.finalizing = true;
-        s.recording_has_audio
-    };
+        s.recording_lost_sound = lost_sound;
+    }
     let (app, st) = (app.clone(), st.clone());
     glib::MainContext::default().spawn_local(async move {
         let out = mp4.clone();
@@ -500,15 +550,17 @@ fn finish_recording(app: &adw::Application, st: &Shared, result: Result<PathBuf,
             .await
             .unwrap_or_else(|_| Err("Couldn't finish the recording.".into()));
         timing::mark("finalized");
-        let finished = match (result, remuxed) {
-            (Ok(_), Ok(())) => Ok(mp4),
-            (Ok(_), Err(e)) => Err(format!(
+        let finished = match (error, remuxed) {
+            (None, Ok(())) => Ok(mp4),
+            (None, Err(e)) => Err(format!(
                 "{e} The recording was kept as an .mkv file in Screencasts."
             )),
-            (Err(e), Ok(())) => Err(format!(
+            (Some(e), Ok(())) => Err(format!(
                 "{e} What was recorded so far was saved in Screencasts."
             )),
-            (Err(e), Err(_)) => Err(e),
+            (Some(e), Err(_)) => Err(format!(
+                "{e} The recording was kept as an .mkv file in Screencasts."
+            )),
         };
         st.borrow_mut().finalizing = false;
         dispatch(&app, &st, Event::RecordingFinished(finished));
@@ -730,6 +782,23 @@ fn save_dir(config: &Config) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_recording_holds_logout_until_it_is_finished() {
+        use State::*;
+        assert_eq!(logout_hold(Selecting, Starting), Some(true));
+        assert_eq!(logout_hold(Starting, Recording), None);
+        assert_eq!(logout_hold(Recording, Stopping), None);
+        assert_eq!(logout_hold(Stopping, Idle), Some(false));
+        assert_eq!(logout_hold(Starting, Idle), Some(false));
+        assert_eq!(logout_hold(Recording, Idle), Some(false));
+        // Screenshots are quick: never held.
+        assert_eq!(logout_hold(Idle, Grabbing(Mode::Screenshot)), None);
+        assert_eq!(logout_hold(Selecting, Saving), None);
+        assert_eq!(logout_hold(Saving, Idle), None);
+        assert_eq!(logout_hold(Selecting, Idle), None);
+        assert_eq!(logout_hold(Idle, Idle), None);
+    }
 
     #[test]
     fn record_start_waits_for_overlay_close_animation() {

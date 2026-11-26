@@ -47,6 +47,7 @@ pub fn test_source_description(w: u32, h: u32) -> String {
 /// bridge labels buffers as system-memory BGRx; VA imports their DMA-BUFs
 /// anyway (spike S2b). Every audio element is named `audio-…`, so the recorder
 /// can tell a lost sound device from a broken recording.
+#[cfg(test)]
 pub fn encode_description(
     enc: Encoder,
     stream: (u32, u32),
@@ -54,26 +55,48 @@ pub fn encode_description(
     out: &Path,
     audio: Option<&AudioPlan>,
 ) -> Result<String, String> {
-    let sound = match audio {
+    match audio {
         Some(plan) => {
-            let mut branches = Vec::new();
-            if plan.desktop {
-                branches.push(audio_branch(
-                    "desktop",
-                    "stream-properties=\"props,stream.capture.sink=true\"",
-                ));
-            }
-            if let Some(target) = &plan.mic {
-                let target = match target {
-                    Some(name) => format!("target-object={}", quoted_text(name)?),
-                    None => String::new(),
-                };
-                branches.push(audio_branch("mic", &target));
-            }
-            Some((branches, plan.encoder))
+            encode_with_branches(enc, stream, crop, out, &sound_branches(plan)?, plan.encoder)
         }
-        None => None,
-    };
+        None => build(enc, stream, crop, out, None),
+    }
+}
+
+/// The plan's sound sources as `(name, pipeline text)`: `desktop`, then `mic`.
+pub fn sound_branches(plan: &AudioPlan) -> Result<Vec<(String, String)>, String> {
+    let mut branches = Vec::new();
+    if plan.desktop {
+        branches.push((
+            "desktop".to_string(),
+            audio_branch(
+                "desktop",
+                "stream-properties=\"props,stream.capture.sink=true\"",
+            ),
+        ));
+    }
+    if let Some(target) = &plan.mic {
+        let target = match target {
+            Some(name) => format!("target-object={}", quoted_text(name)?),
+            None => String::new(),
+        };
+        branches.push(("mic".to_string(), audio_branch("mic", &target)));
+    }
+    Ok(branches)
+}
+
+/// The encoder pipeline with these sound branches mixed into one AAC track
+/// (`aac` names the encoder); with none, the file has no sound track.
+pub fn encode_with_branches(
+    enc: Encoder,
+    stream: (u32, u32),
+    crop: Crop,
+    out: &Path,
+    branches: &[(String, String)],
+    aac: &str,
+) -> Result<String, String> {
+    let sound =
+        (!branches.is_empty()).then(|| (branches.iter().map(|(_, d)| d.clone()).collect(), aac));
     build(enc, stream, crop, out, sound)
 }
 
@@ -95,12 +118,34 @@ pub fn encode_description_with_test_audio(
     )
 }
 
-/// A test tone that can be made to fail after `error_after` buffers (tests only).
+/// A test sound source (tests only).
 #[cfg(test)]
-pub fn test_audio_branch(name: &str, freq: u32, error_after: Option<u32>) -> String {
-    let fail = error_after
-        .map(|n| format!(" ! identity name=audio-{name}-fail error-after={n}"))
-        .unwrap_or_default();
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TestTone {
+    /// A tone at this frequency.
+    Tone(u32),
+    /// A tone that fails after this many buffers, like an unplugged device.
+    FailsAfter { freq: u32, buffers: u32 },
+    /// A source that fails while starting, like a device that isn't there.
+    CantStart,
+}
+
+/// A test sound branch named `audio-{name}…` (tests only).
+#[cfg(test)]
+pub fn test_audio_branch(name: &str, tone: TestTone) -> String {
+    let (freq, fail) = match tone {
+        TestTone::CantStart => {
+            return format!(
+                "filesrc name=audio-{name} location=/nonexistent/flick-test.wav \
+                 ! queue name=audio-{name}-queue ! audio-mix."
+            );
+        }
+        TestTone::Tone(freq) => (freq, String::new()),
+        TestTone::FailsAfter { freq, buffers } => (
+            freq,
+            format!(" ! identity name=audio-{name}-fail error-after={buffers}"),
+        ),
+    };
     format!(
         "audiotestsrc name=audio-{name} is-live=true freq={freq} ! audio/x-raw,rate=48000,channels=2{fail} \
          ! queue name=audio-{name}-queue ! audio-mix."
@@ -343,7 +388,7 @@ mod tests {
     #[test]
     fn test_audio_branch_exact() {
         assert_eq!(
-            test_audio_branch("mic", 440, Some(20)),
+            test_audio_branch("mic", TestTone::FailsAfter { freq: 440, buffers: 20 }),
             "audiotestsrc name=audio-mic is-live=true freq=440 ! audio/x-raw,rate=48000,channels=2 ! identity name=audio-mic-fail error-after=20 ! queue name=audio-mic-queue ! audio-mix."
         );
     }
@@ -360,8 +405,14 @@ mod tests {
             h: 360,
         };
         let branches = vec![
-            test_audio_branch("desktop", 440, None),
-            test_audio_branch("mic", 880, Some(5)),
+            test_audio_branch("desktop", TestTone::Tone(440)),
+            test_audio_branch(
+                "mic",
+                TestTone::FailsAfter {
+                    freq: 880,
+                    buffers: 5,
+                },
+            ),
         ];
         for d in [
             encode_description(Encoder::X264, (640, 360), full, &mkv, None).unwrap(),
