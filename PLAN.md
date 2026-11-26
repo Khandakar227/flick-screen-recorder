@@ -196,15 +196,15 @@ Pressing Print dims the screen and shows the panel at the bottom of the primary 
 
 ### 5.4 Recording flow
 
-1. Shift+Ctrl+Alt+R, or V in the panel, opens the overlay in record mode. The overlay is transparent over the **live** screen and dims everything outside the selection.
-2. **Pre-warm.** At that same moment Flick starts the screen stream in the background. The restore token means no dialog, but GNOME's sharing indicator appears.
-3. Adjust the selection, toggle mic, desktop audio and effects, then press Enter. The overlay disappears, and recording starts with the first frame that **no longer contains the overlay**. Frames arriving before that are discarded.
-4. While recording, the top bar shows a red dot and the elapsed time (from the add-on). Any of these stops the recording:
-   - clicking the top-bar indicator
+1. Shift+Ctrl+Alt+R, or V in the panel, opens the overlay in record mode. Like screenshot mode, it's drawn over a **frozen** frame grabbed through the remembered screen share (~60 ms). GNOME 46 draws nothing behind a fullscreen window, so a live see-through overlay isn't possible (spike S5b).
+2. Adjust the selection and toggles (Show Pointer now; mic, desktop audio and effects in later phases), then press Enter.
+3. The overlay closes. After 50 ms, so the overlay is gone from the screen, Flick starts a new screen share (~30 ms with the restore token) and records from its first frame. GNOME's orange sharing pill is in the top bar for as long as the recording runs.
+4. Any of these stops the recording:
    - pressing Shift+Ctrl+Alt+R again
-   - using GNOME's own "Stop sharing"
-5. On stop, Flick drains the look-ahead, closes the MKV and remuxes it into `~/Videos/Screencasts/Screencast from YYYY-MM-DD HH-MM-SS.mp4`. A notification offers **Open** and **Show in Files**.
-6. Pressing Esc during selection closes the stream and saves nothing.
+   - using GNOME's own "Stop sharing" in that pill
+   - clicking the top-bar indicator (from the add-on, Phase 4)
+5. On stop, Flick closes the MKV and remuxes it into `~/Videos/Screencasts/Screencast from YYYY-MM-DD HH-MM-SS.mp4`. A notification "Screencast recorded" offers **Show in Files**, and clicking it opens the video.
+6. Pressing Esc during selection saves nothing.
 
 ### 5.5 Effects (record mode, ✨ on)
 
@@ -229,7 +229,7 @@ One welcome window with two choices, then done:
 1. "Use **Print** and **Shift+Ctrl+Alt+R** for Flick?" Recommended: yes. GNOME's own bindings come back when you switch this off in Settings. Removing a `.deb` can't change per-user settings, so the shortcut's command handles it: if Flick is gone, the first Print press resets GNOME's bindings and the next press opens GNOME's tool.
 2. Flick turns on its GNOME add-on, which brings click highlights, the top-bar timer and Window screenshots. It takes effect after the next logout and login. You can skip it; §6.6 lists what changes.
 
-After that, GNOME itself asks once for screenshot permission (first screenshot) and shows the screen picker once (first recording). Both choices are remembered. The mic needs no permission dialog outside Flatpak.
+After that, GNOME shows its screen picker once, on the first screenshot or recording. The choice is remembered. The mic needs no permission dialog outside Flatpak.
 
 ### 5.7 Settings (⚙)
 
@@ -301,8 +301,21 @@ mic: pipewiresrc ─┐                                        │
 desktop: pipewiresrc (stream.capture.sink=true) ─┴─▶ audiomixer → AAC ─┘
 ```
 
+**Phase 2 (as built on this stack, spike S2, 2026-11-26).** The diagram above is the end state. Phase 2 records without effects:
+
+```
+pipewiresrc (DMA-BUF, linear BGRx, GNOME draws the pointer)
+  → appsink ─(same buffers, labelled as system-memory BGRx)─▶ appsrc
+  → vapostproc (upload, BGRx→NV12, crop, GPU) → videorate (30 fps)
+  → vah264lpenc → h264parse → matroskamux → .mkv ──(on stop: remux)──▶ .mp4
+```
+
+- **Why:** on PipeWire 1.0.5, `pipewiresrc` offers DMA-BUFs only in GStreamer's old caps, and GNOME hands over **linear** buffers (modifier 0). GStreamer 1.24's `vapostproc` imports RGB DMA-BUFs only in Intel's Y-tiled layout, so it can't take them directly.
+- **Measured cost of the bridge:** about **2.4 ms of CPU per frame** (~7% of one core at 30 fps). The plain CPU path costs 15.6 ms per frame. GNOME still renders straight into GPU buffers, which is cheap for GNOME Shell.
+- **True zero-copy** needs Flick's own PipeWire reader asking GNOME for Y-tiled buffers. That reader also brings the cursor metadata Phase 4 needs, so it's deferred to Phase 4.
+
 **Rules**
-- **Frames never touch the CPU.** PipeWire DMA-BUFs are imported into VA; the first `vapostproc` copies them, on the GPU, into Flick's own surfaces. Holding PipeWire's own buffers for the look-ahead would stall GNOME.
+- **Frames should never touch the CPU.** That's the end state; Phase 2 makes one upload copy (above). PipeWire DMA-BUFs are imported into VA; the first `vapostproc` copies them, on the GPU, into Flick's own surfaces. Holding PipeWire's own buffers for the look-ahead would stall GNOME.
 - **The encoder is chosen once.** Try `vah264lpenc`, then `vah264enc`, then `x264enc` (software; Settings says so). Probe once and cache the result.
 - **Keyframe every 2 s**, so seeking works across idle stretches.
 - **Desktop sound follows the default output** (`stream.capture.sink=true`), so plugging in headphones mid-recording just works.
@@ -310,7 +323,7 @@ desktop: pipewiresrc (stream.capture.sink=true) ─┴─▶ audiomixer → AAC 
 **Gotchas**
 - **Cursor-only buffers.** When only the pointer moves, GNOME sends buffers with cursor metadata and no image. Update the timeline and don't push a frame.
 - **Resolution changes mid-stream.** Re-derive the crop; the output size stays fixed.
-- **The overlay must not be recorded.** After the overlay is hidden, drop frames until one arrives with a timestamp after the overlay's surface was unmapped plus one compositor frame.
+- **The overlay must not be recorded.** The recording's screen share starts only after the overlay has closed (§5.4), so its first frame is already clean.
 
 ### 6.3 Timeline and timestamps
 
@@ -337,8 +350,8 @@ desktop: pipewiresrc (stream.capture.sink=true) ─┴─▶ audiomixer → AAC 
 ### 6.5 Screenshot path
 
 - **Grab and save:** one frame from a ScreenCast session (restore token, monitor source, cursor hidden), read with `pipewiresrc ! videoconvert ! appsink`, then the session is closed. Flick crops the frozen frame, puts the crop on the `GdkClipboard` while the overlay is still focused, closes the overlay, then saves a PNG with fast compression.
-- **Never use a ScreenCast session for screenshots.** It's slower, and GNOME's sharing indicator would appear in the shot.
-- **Show Pointer:** whatever GNOME's portal does with the pointer (spike S4) decides how this toggle behaves in screenshot mode. If the portal can't help, the toggle is hidden in screenshot mode.
+- **GNOME's sharing pill** is in every frozen frame (top bar, right side); the user accepted this (spike S7).
+- **Show Pointer:** hidden in screenshot mode (the grab hides the pointer). In record mode it picks GNOME's cursor mode: embedded or hidden.
 
 ### 6.6 The add-on
 
@@ -381,12 +394,11 @@ io.github.flick.Flick.Shell   (object /io/github/flick/Flick/Shell)
 ### 6.7 State machine
 
 ```
-Idle ──hotkey/launch──▶ Selecting(mode)
-Selecting(screenshot) ──capture──▶ Saving ──▶ Idle
-Selecting(record) ──(pre-warm) StreamStarting ▶ StreamReady
-StreamReady ──capture──▶ Recording ──stop──▶ Stopping ──▶ Idle
-   Stopping = drain look-ahead → close MKV → remux → notify
-Selecting ──Esc──▶ (close stream) ──▶ Idle
+Idle ──Print / record hotkey──▶ Grabbing(mode) ──frame──▶ Selecting
+Selecting ──capture (screenshot)──▶ Saving ──▶ Idle
+Selecting ──capture (record)──▶ Starting ──stream──▶ Recording ──stop──▶ Stopping ──▶ Idle
+   Stopping = close MKV → remux → notify
+Selecting ──Esc──▶ Idle
 any ──error──▶ Idle + notification
 ```
 
@@ -479,8 +491,9 @@ Split into more crates only if a real boundary appears.
 - *Done when* Print on your laptop opens Flick, you can't tell it apart from GNOME's tool except for Flick's extras, and the screenshot targets in §7 are met.
 
 **Phase 2: Recording (video)**
-- Starts with spike S2.
-- Portal session with restore token; pre-warm; start without the overlay in the recording; plain pointer drawn from metadata; constant frame rate; MKV → MP4; stop by hotkey or GNOME's indicator; the failure cases in §6.8; record-mode panel.
+- Spike S2 done (§6.2 "Phase 2 as built").
+- Record mode on the frozen overlay; a new screen share starts after the overlay closes; GNOME draws the pointer (Show Pointer picks embedded or hidden). Flick drawing it from metadata moves to Phase 4 with the effects.
+- Constant frame rate; MKV → MP4; stop by hotkey or GNOME's indicator; the failure cases in §6.8; record-mode panel; Shift+Ctrl+Alt+R joins Print in the shortcut takeover.
 - *Done when* a 10-minute 1080p30 recording meets §7, plays in Firefox, Chrome and VLC, and killing Flick mid-recording leaves a playable file.
 
 **Phase 3: Audio**
@@ -488,7 +501,7 @@ Split into more crates only if a real boundary appears.
 - *Done when* the clap test in §7 passes and unplugging headphones mid-recording keeps sound recording.
 
 **Phase 4: Add-on and effects**
-- Starts with spikes S1 and S3.
+- Starts with spikes S1 and S3, and Flick's own PipeWire reader: it asks GNOME for Y-tiled DMA-BUFs so frames go to VA with no CPU copy, and it reads the cursor metadata the effects need.
 - Add-on: clicks plus the top-bar timer and stop; enabled from first run.
 - Timeline, look-ahead, smooth cursor, zoom follow, click rings, ✨ menu, no-add-on fallback.
 - *Done when* an effects-on recording meets §7, zooms visibly start before clicks, and nothing jitters while the pointer is still.
@@ -506,7 +519,7 @@ Split into more crates only if a real boundary appears.
 | # | Question | Decides |
 |---|---|---|
 | S1 | Does a `Clutter.Event.add_filter` in a GNOME 46 add-on see clicks on other apps' windows (and touchpad taps)? What clock do Clutter event times use? | Whether add-on clicks work as designed; the timestamp mapping |
-| S2 | Can our PipeWire reader hand DMA-BUFs to `vapostproc` (GStreamer 1.24 `DMA_DRM` caps vs PipeWire 1.0.5 formats and modifiers)? CPU compared with the 11% baseline? | The zero-copy path; whether a GL import step is needed |
+| S2 | ~~Can our PipeWire reader hand DMA-BUFs to `vapostproc`?~~ **Done 2026-11-26.** `pipewiresrc` gives linear DMA-BUFs that `vapostproc` won't import; bridging them as system memory costs 2.4 ms per frame (§6.2) | Phase 2 uses the bridge; the own reader (Y-tiled, zero-copy, cursor metadata) moves to Phase 4 |
 | S3 | Can `vapostproc` change its crop every frame smoothly, with `vacompositor` overlaying the cursor layer? | VA-only effects, or the GL fallback |
 | S4 | GNOME 46 Screenshot portal: does it flash, play a sound or include the pointer? How fast is it? | Show Pointer in screenshot mode; masking the flash |
 | S5 | How fast does a fullscreen transparent GTK window appear on GNOME 46, and is it animated? Does it cover the top bar? | Meeting the ≤ 150 ms panel target; the overlay technique |
