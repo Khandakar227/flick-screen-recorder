@@ -37,7 +37,9 @@ impl Encoder {
 
 /// The first encoder `has` reports as installed, in order of preference.
 pub fn pick(has: &dyn Fn(&str) -> bool) -> Option<Encoder> {
-    [Encoder::VaLowPower, Encoder::Va, Encoder::X264].into_iter().find(|e| has(e.element()))
+    [Encoder::VaLowPower, Encoder::Va, Encoder::X264]
+        .into_iter()
+        .find(|e| has(e.element()))
 }
 
 /// `pick` against the GStreamer elements installed on this system.
@@ -51,12 +53,18 @@ mod tests {
 
     #[test]
     fn pick_prefers_low_power() {
-        assert_eq!(pick(&|n| matches!(n, "vah264lpenc" | "vah264enc" | "x264enc")), Some(Encoder::VaLowPower));
+        assert_eq!(
+            pick(&|n| matches!(n, "vah264lpenc" | "vah264enc" | "x264enc")),
+            Some(Encoder::VaLowPower)
+        );
     }
 
     #[test]
     fn pick_uses_full_va_without_low_power() {
-        assert_eq!(pick(&|n| matches!(n, "vah264enc" | "x264enc")), Some(Encoder::Va));
+        assert_eq!(
+            pick(&|n| matches!(n, "vah264enc" | "x264enc")),
+            Some(Encoder::Va)
+        );
     }
 
     #[test]

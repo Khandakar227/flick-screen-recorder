@@ -9,7 +9,9 @@ use std::path::Path;
 pub const FPS: u32 = 30;
 
 fn quoted(path: &Path) -> Result<String, String> {
-    let s = path.to_str().ok_or("The recording path isn't valid text.")?;
+    let s = path
+        .to_str()
+        .ok_or("The recording path isn't valid text.")?;
     if s.contains('"') {
         return Err("The recording path contains a quote character.".into());
     }
@@ -34,7 +36,12 @@ pub fn test_source_description(w: u32, h: u32) -> String {
 
 /// The bridge's appsrc through to the `.mkv`. The bridge labels buffers as
 /// system-memory BGRx; VA imports their DMA-BUFs anyway (spike S2b).
-pub fn encode_description(enc: Encoder, stream: (u32, u32), crop: Crop, out: &Path) -> Result<String, String> {
+pub fn encode_description(
+    enc: Encoder,
+    stream: (u32, u32),
+    crop: Crop,
+    out: &Path,
+) -> Result<String, String> {
     let (sw, sh) = stream;
     let source = format!(
         "appsrc name=src is-live=true format=time do-timestamp=true \
@@ -80,12 +87,23 @@ mod tests {
     use gstreamer as gst;
     use std::path::Path;
 
-    const CROP: Crop = Crop { x: 320, y: 180, w: 1280, h: 720 };
+    const CROP: Crop = Crop {
+        x: 320,
+        y: 180,
+        w: 1280,
+        h: 720,
+    };
 
     #[test]
     fn encode_description_va_exact() {
         assert_eq!(
-            encode_description(Encoder::VaLowPower, (1920, 1080), CROP, Path::new("/v/a b.mkv")).unwrap(),
+            encode_description(
+                Encoder::VaLowPower,
+                (1920, 1080),
+                CROP,
+                Path::new("/v/a b.mkv")
+            )
+            .unwrap(),
             r#"appsrc name=src is-live=true format=time do-timestamp=true caps="video/x-raw,format=BGRx,width=1920,height=1080,framerate=0/1" ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720 ! videorate ! video/x-raw(memory:VAMemory),framerate=30/1 ! vah264lpenc rate-control=cqp qpi=24 qpp=26 b-frames=0 key-int-max=60 ! h264parse ! matroskamux ! filesink location="/v/a b.mkv""#
         );
     }
@@ -100,7 +118,13 @@ mod tests {
 
     #[test]
     fn encode_description_rejects_quote_in_path() {
-        assert!(encode_description(Encoder::VaLowPower, (1920, 1080), CROP, Path::new("/v/a\"b.mkv")).is_err());
+        assert!(encode_description(
+            Encoder::VaLowPower,
+            (1920, 1080),
+            CROP,
+            Path::new("/v/a\"b.mkv")
+        )
+        .is_err());
     }
 
     #[test]
@@ -129,7 +153,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mkv = tmp.path().join("a.mkv");
         for d in [
-            encode_description(Encoder::X264, (640, 360), Crop { x: 0, y: 0, w: 640, h: 360 }, &mkv).unwrap(),
+            encode_description(
+                Encoder::X264,
+                (640, 360),
+                Crop {
+                    x: 0,
+                    y: 0,
+                    w: 640,
+                    h: 360,
+                },
+                &mkv,
+            )
+            .unwrap(),
             remux_description(&mkv, &tmp.path().join("a.mp4")).unwrap(),
             test_source_description(640, 360),
         ] {

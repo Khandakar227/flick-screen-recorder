@@ -38,8 +38,12 @@ fn run_remux(mkv: &Path, mp4: &Path) -> Result<(), String> {
     );
     let _ = pipeline.set_state(gst::State::Null);
     match msg.as_ref().map(|m| m.view()) {
-        Some(gst::MessageView::Eos(_)) if std::fs::metadata(mp4).is_ok_and(|m| m.len() > 0) => Ok(()),
-        Some(gst::MessageView::Error(e)) => Err(format!("Couldn't finish the recording: {}", e.error())),
+        Some(gst::MessageView::Eos(_)) if std::fs::metadata(mp4).is_ok_and(|m| m.len() > 0) => {
+            Ok(())
+        }
+        Some(gst::MessageView::Error(e)) => {
+            Err(format!("Couldn't finish the recording: {}", e.error()))
+        }
         _ => Err("Couldn't finish the recording.".into()),
     }
 }
@@ -54,7 +58,10 @@ mod tests {
     fn run(description: &str) {
         let p = gst::parse::launch(description).unwrap();
         p.set_state(gst::State::Playing).unwrap();
-        let _ = p.bus().unwrap().timed_pop_filtered(gst::ClockTime::from_seconds(20), &[gst::MessageType::Eos, gst::MessageType::Error]);
+        let _ = p.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(20),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
         p.set_state(gst::State::Null).unwrap();
     }
 
@@ -68,12 +75,19 @@ mod tests {
         .unwrap();
         let n = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let c = n.clone();
-        p.by_name("sink").unwrap().static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            gst::PadProbeReturn::Ok
-        });
+        p.by_name("sink")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
         p.set_state(gst::State::Playing).unwrap();
-        let _ = p.bus().unwrap().timed_pop_filtered(gst::ClockTime::from_seconds(20), &[gst::MessageType::Eos, gst::MessageType::Error]);
+        let _ = p.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(20),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
         p.set_state(gst::State::Null).unwrap();
         n.load(std::sync::atomic::Ordering::Relaxed)
     }

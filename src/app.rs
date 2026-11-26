@@ -216,17 +216,12 @@ fn start_grab(app: &adw::Application, st: &Shared) {
     let app = app.clone();
     let st = st.clone();
     glib::MainContext::default().spawn_local(async move {
-        let mut ui_state: UiState = config::load(&config::state_path());
-        let result = portal::grab_screen(ui_state.screencast_token.clone()).await;
+        let token = config::load::<UiState>(&config::state_path()).screencast_token;
+        let result = portal::grab_screen(token).await;
         timing::mark("grabbed");
         let event = match result {
             Ok(grab) => {
-                if grab.token.is_some() && grab.token != ui_state.screencast_token {
-                    ui_state.screencast_token = grab.token.clone();
-                    if let Err(e) = config::save(&config::state_path(), &ui_state) {
-                        eprintln!("flick: can't remember the screen choice: {e}");
-                    }
-                }
+                remember_screen_token(grab.token.clone());
                 match frozen_layout(grab.stream_origin, grab.image.width, grab.image.height) {
                     Some(layout) => {
                         let image = Rc::new(grab.image);
@@ -239,10 +234,27 @@ fn start_grab(app: &adw::Application, st: &Shared) {
                     None => Event::GrabFinished(Err("Screen layout changed; try again.".into())),
                 }
             }
-            Err(message) => Event::GrabFinished(Err(message)),
+            Err(e) => {
+                remember_screen_token(e.token);
+                Event::GrabFinished(Err(e.message))
+            }
         };
         dispatch(&app, &st, event);
     });
+}
+
+/// Saves GNOME's new restore token (they're single-use) so the next screen
+/// share doesn't show the picker again.
+fn remember_screen_token(token: Option<String>) {
+    let Some(token) = token else { return };
+    let path = config::state_path();
+    let mut ui_state: UiState = config::load(&path);
+    if ui_state.screencast_token.as_deref() != Some(token.as_str()) {
+        ui_state.screencast_token = Some(token);
+        if let Err(e) = config::save(&path, &ui_state) {
+            eprintln!("flick: can't remember the screen choice: {e}");
+        }
+    }
 }
 
 /// The monitor the frame came from, as a one-monitor layout, if the frame's

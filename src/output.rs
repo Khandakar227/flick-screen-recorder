@@ -49,7 +49,10 @@ pub fn screencasts_dir(videos: Option<&Path>, home: &Path) -> PathBuf {
 
 /// `Screencast from YYYY-MM-DD HH-MM-SS`, matching GNOME's naming.
 pub fn screencast_stem(t: &glib::DateTime) -> String {
-    let stamp = t.format("%Y-%m-%d %H-%M-%S").map(|s| s.to_string()).unwrap_or_default();
+    let stamp = t
+        .format("%Y-%m-%d %H-%M-%S")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     format!("Screencast from {stamp}")
 }
 
@@ -58,8 +61,15 @@ pub fn screencast_stem(t: &glib::DateTime) -> String {
 pub fn reserve_pair(dir: &Path, stem: &str) -> io::Result<(PathBuf, PathBuf)> {
     std::fs::create_dir_all(dir)?;
     for i in 0u32.. {
-        let base = if i == 0 { stem.to_string() } else { format!("{stem}-{i}") };
-        let (mkv, mp4) = (dir.join(format!("{base}.mkv")), dir.join(format!("{base}.mp4")));
+        let base = if i == 0 {
+            stem.to_string()
+        } else {
+            format!("{stem}-{i}")
+        };
+        let (mkv, mp4) = (
+            dir.join(format!("{base}.mkv")),
+            dir.join(format!("{base}.mp4")),
+        );
         if mp4.exists() {
             continue;
         }
@@ -130,8 +140,14 @@ mod tests {
 
     #[test]
     fn screencasts_dir_uses_videos_or_home() {
-        assert_eq!(screencasts_dir(Some(Path::new("/v")), Path::new("/h")), PathBuf::from("/v/Screencasts"));
-        assert_eq!(screencasts_dir(None, Path::new("/h")), PathBuf::from("/h/Screencasts"));
+        assert_eq!(
+            screencasts_dir(Some(Path::new("/v")), Path::new("/h")),
+            PathBuf::from("/v/Screencasts")
+        );
+        assert_eq!(
+            screencasts_dir(None, Path::new("/h")),
+            PathBuf::from("/h/Screencasts")
+        );
     }
 
     #[test]
@@ -148,6 +164,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("S.mp4"), b"x").unwrap();
         std::fs::write(t.path().join("S-1.mkv"), b"x").unwrap();
-        assert_eq!(reserve_pair(t.path(), "S").unwrap(), (t.path().join("S-2.mkv"), t.path().join("S-2.mp4")));
+        assert_eq!(
+            reserve_pair(t.path(), "S").unwrap(),
+            (t.path().join("S-2.mkv"), t.path().join("S-2.mp4"))
+        );
     }
 }

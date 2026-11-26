@@ -1,16 +1,19 @@
-//! One frozen frame of a monitor through GNOME's ScreenCast portal: fast
+//! GNOME's ScreenCast portal: one frozen frame for the overlay, fast
 //! (~60 ms with a restore token), silent, and without the pointer. GNOME's
 //! orange "sharing" pill is in the frame; the user accepted that (spike S7).
+//! Also the screen share a recording reads from (`ScreenShare`).
 
 use crate::image::RgbaImage;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use ashpd::desktop::{PersistMode, Session};
 use ashpd::WindowIdentifier;
+use futures_util::StreamExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use gtk::gio;
+use gtk::{gio, glib};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// How long to wait for GNOME's first frame before giving up.
@@ -22,6 +25,23 @@ pub struct Grab {
     pub token: Option<String>,
     /// The shared monitor's logical position, if GNOME reported it.
     pub stream_origin: Option<(i32, i32)>,
+}
+
+/// A failed screen share. GNOME's restore tokens are single-use, so a token
+/// issued before the failure is passed back to be remembered.
+#[derive(Debug)]
+pub struct StartError {
+    pub message: String,
+    pub token: Option<String>,
+}
+
+/// GNOME draws the pointer into the frames when Show Pointer is on.
+pub fn cursor_mode(pointer: bool) -> CursorMode {
+    if pointer {
+        CursorMode::Embedded
+    } else {
+        CursorMode::Hidden
+    }
 }
 
 /// Copies `h` rows of `w` RGBA pixels out of a buffer whose rows are `stride` bytes.
@@ -46,58 +66,134 @@ pub fn pack_rgba(w: u32, h: u32, stride: usize, data: &[u8]) -> Result<RgbaImage
     })
 }
 
-/// Grabs one frame of the remembered monitor. Without a valid `token`, GNOME
-/// shows its screen picker first.
-pub async fn grab_screen(token: Option<String>) -> Result<Grab, String> {
-    let proxy = Screencast::new().await.map_err(describe)?;
-    let session = proxy.create_session().await.map_err(describe)?;
-    let result = grab_from(&proxy, &session, token).await;
-    if let Err(e) = session.close().await {
-        eprintln!("flick: couldn't close the screen-share session: {e}");
-    }
-    result
+/// An open ScreenCast session on the remembered monitor. GNOME shows its
+/// orange sharing pill for as long as it's open.
+pub struct ScreenShare {
+    session: Rc<Session<'static, Screencast<'static>>>,
+    fd: Option<OwnedFd>,
+    closed_watch: Option<glib::JoinHandle<()>>,
+    pub node: u32,
+    /// The shared monitor's logical position, if GNOME reported it.
+    pub origin: Option<(i32, i32)>,
+    /// A new restore token to remember, if GNOME issued one.
+    pub token: Option<String>,
 }
 
-async fn grab_from(
-    proxy: &Screencast<'_>,
-    session: &Session<'_, Screencast<'_>>,
+impl ScreenShare {
+    /// Starts sharing the remembered monitor. Without a valid `token`, GNOME
+    /// shows its screen picker first.
+    pub async fn start(
+        token: Option<String>,
+        cursor: CursorMode,
+    ) -> Result<ScreenShare, StartError> {
+        let fail = |message: String, token: Option<String>| StartError { message, token };
+        let proxy = Screencast::new()
+            .await
+            .map_err(|e| fail(describe(e), None))?;
+        let session = proxy
+            .create_session()
+            .await
+            .map_err(|e| fail(describe(e), None))?;
+        let opened = open(&proxy, &session, cursor, token).await;
+        match opened {
+            Ok((fd, node, origin, token)) => Ok(ScreenShare {
+                session: Rc::new(session),
+                fd: Some(fd),
+                closed_watch: None,
+                node,
+                origin,
+                token,
+            }),
+            Err(e) => {
+                let _ = session.close().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The PipeWire connection for this share (once).
+    pub fn take_fd(&mut self) -> Option<OwnedFd> {
+        self.fd.take()
+    }
+
+    /// Calls `f` if GNOME closes the share ("Stop sharing" in the top bar).
+    pub fn on_closed(&mut self, f: impl FnOnce() + 'static) {
+        let session = self.session.clone();
+        self.closed_watch = Some(glib::MainContext::default().spawn_local(async move {
+            if let Ok(mut closed) = session.receive_closed().await {
+                if closed.next().await.is_some() {
+                    f();
+                }
+            }
+        }));
+    }
+
+    pub async fn close(self) {
+        if let Some(watch) = self.closed_watch {
+            watch.abort();
+        }
+        if let Err(e) = self.session.close().await {
+            eprintln!("flick: couldn't close the screen-share session: {e}");
+        }
+    }
+}
+
+async fn open(
+    proxy: &Screencast<'static>,
+    session: &Session<'static, Screencast<'static>>,
+    cursor: CursorMode,
     token: Option<String>,
-) -> Result<Grab, String> {
+) -> Result<(OwnedFd, u32, Option<(i32, i32)>, Option<String>), StartError> {
+    let fail = |message: String, token: Option<String>| StartError { message, token };
     proxy
         .select_sources(
             session,
-            CursorMode::Hidden,
+            cursor,
             SourceType::Monitor.into(),
             false,
             token.as_deref(),
             PersistMode::ExplicitlyRevoked,
         )
         .await
-        .map_err(describe)?;
+        .map_err(|e| fail(describe(e), None))?;
     let response = proxy
         .start(session, &WindowIdentifier::default())
         .await
-        .map_err(describe)?
-        .response()
-        .map_err(describe)?;
+        .and_then(|r| r.response())
+        .map_err(|e| fail(describe(e), None))?;
+    let new_token = response.restore_token().map(str::to_string);
     let stream = response
         .streams()
         .first()
         .cloned()
-        .ok_or("GNOME didn't share a screen.")?;
+        .ok_or_else(|| fail("GNOME didn't share a screen.".into(), new_token.clone()))?;
     let fd = proxy
         .open_pipe_wire_remote(session)
         .await
-        .map_err(describe)?;
-    let node = stream.pipe_wire_node_id();
-    let image = gio::spawn_blocking(move || first_frame(fd, node))
-        .await
-        .map_err(|_| "Reading the screen failed unexpectedly.".to_string())??;
-    Ok(Grab {
-        image,
-        token: response.restore_token().map(str::to_string),
-        stream_origin: stream.position(),
-    })
+        .map_err(|e| fail(describe(e), new_token.clone()))?;
+    Ok((fd, stream.pipe_wire_node_id(), stream.position(), new_token))
+}
+
+/// Grabs one frame of the remembered monitor, without the pointer.
+pub async fn grab_screen(token: Option<String>) -> Result<Grab, StartError> {
+    let mut share = ScreenShare::start(token, CursorMode::Hidden).await?;
+    let node = share.node;
+    let frame = match share.take_fd() {
+        Some(fd) => gio::spawn_blocking(move || first_frame(fd, node))
+            .await
+            .unwrap_or_else(|_| Err("Reading the screen failed unexpectedly.".to_string())),
+        None => Err("Couldn't read the screen.".to_string()),
+    };
+    let (token, origin) = (share.token.clone(), share.origin);
+    share.close().await;
+    match frame {
+        Ok(image) => Ok(Grab {
+            image,
+            token,
+            stream_origin: origin,
+        }),
+        Err(message) => Err(StartError { message, token }),
+    }
 }
 
 /// Pulls the first frame of PipeWire node `node` as RGBA.
@@ -183,6 +279,12 @@ mod tests {
             img.data,
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
+    }
+
+    #[test]
+    fn cursor_mode_follows_pointer_toggle() {
+        assert_eq!(cursor_mode(true), CursorMode::Embedded);
+        assert_eq!(cursor_mode(false), CursorMode::Hidden);
     }
 
     #[test]

@@ -84,7 +84,10 @@ fn launch(description: &str) -> Result<gst::Pipeline, String> {
 
 fn caps_size(caps: &gst::CapsRef) -> Option<(u32, u32)> {
     let s = caps.structure(0)?;
-    Some((s.get::<i32>("width").ok()? as u32, s.get::<i32>("height").ok()? as u32))
+    Some((
+        s.get::<i32>("width").ok()? as u32,
+        s.get::<i32>("height").ok()? as u32,
+    ))
 }
 
 fn bgrx_caps((w, h): (u32, u32)) -> gst::Caps {
@@ -107,7 +110,9 @@ impl Recorder {
     ) -> Result<Recorder, String> {
         let encode = launch(&encode_description(encoder, stream, crop, &out_mkv)?)?;
         let (source_desc, fd) = match source {
-            Source::ScreenShare { fd, node } => (source_description(fd.as_raw_fd(), node), Some(fd)),
+            Source::ScreenShare { fd, node } => {
+                (source_description(fd.as_raw_fd(), node), Some(fd))
+            }
             Source::Test { width, height } => (test_source_description(width, height), None),
         };
         let source = launch(&source_desc)?;
@@ -158,9 +163,10 @@ impl Recorder {
                     };
                     to.push_buffer(buffer)?;
                     if first {
-                        let msg = gst::message::Application::builder(gst::Structure::new_empty(STARTED))
-                            .src(&to)
-                            .build();
+                        let msg =
+                            gst::message::Application::builder(gst::Structure::new_empty(STARTED))
+                                .src(&to)
+                                .build();
                         let _ = to.post_message(msg);
                     }
                     Ok(gst::FlowSuccess::Ok)
@@ -221,8 +227,13 @@ fn watch_buses(inner: &Rc<Inner>) -> Result<(), String> {
         .bus()
         .ok_or("Couldn't watch the screen share.")?
         .add_watch_local(move |_, msg| {
-            let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if matches!(msg.view(), gst::MessageView::Eos(_) | gst::MessageView::Error(_)) {
+            let Some(inner) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if matches!(
+                msg.view(),
+                gst::MessageView::Eos(_) | gst::MessageView::Error(_)
+            ) {
                 if !inner.stopping.get() && !inner.source_ended.replace(true) {
                     (inner.on_event)(RecorderEvent::SourceEnded);
                 }
@@ -238,16 +249,23 @@ fn watch_buses(inner: &Rc<Inner>) -> Result<(), String> {
         .bus()
         .ok_or("Couldn't watch the encoder.")?
         .add_watch_local(move |_, msg| {
-            let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let Some(inner) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
             match msg.view() {
-                gst::MessageView::Application(a) if a.structure().is_some_and(|s| s.name() == STARTED) => {
+                gst::MessageView::Application(a)
+                    if a.structure().is_some_and(|s| s.name() == STARTED) =>
+                {
                     if !inner.started.replace(true) {
                         (inner.on_event)(RecorderEvent::Started);
                     }
                 }
                 gst::MessageView::Eos(_) => finish(&inner),
                 gst::MessageView::Error(e) => {
-                    inner.failure.borrow_mut().get_or_insert_with(|| e.error().to_string());
+                    inner
+                        .failure
+                        .borrow_mut()
+                        .get_or_insert_with(|| e.error().to_string());
                     // An errored pipeline sends no EOS: close what was written now.
                     finish(&inner);
                 }
@@ -256,7 +274,10 @@ fn watch_buses(inner: &Rc<Inner>) -> Result<(), String> {
             glib::ControlFlow::Continue
         })
         .map_err(|e| e.to_string())?;
-    inner.watches.borrow_mut().extend([source_watch, encode_watch]);
+    inner
+        .watches
+        .borrow_mut()
+        .extend([source_watch, encode_watch]);
     Ok(())
 }
 
@@ -312,7 +333,9 @@ mod tests {
     }
 
     fn finished(ev: &Events) -> bool {
-        ev.borrow().iter().any(|e| matches!(e, RecorderEvent::Finished(_)))
+        ev.borrow()
+            .iter()
+            .any(|e| matches!(e, RecorderEvent::Finished(_)))
     }
 
     /// Decodes `path` and returns (frames, width, height).
@@ -330,21 +353,30 @@ mod tests {
         pad.add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
             let mut c = c.lock().unwrap();
             c.0 += 1;
-            if let Some(s) = pad.current_caps().and_then(|caps| caps.structure(0).map(|s| s.to_owned())) {
+            if let Some(s) = pad
+                .current_caps()
+                .and_then(|caps| caps.structure(0).map(|s| s.to_owned()))
+            {
                 c.1 = s.get("width").unwrap_or(0);
                 c.2 = s.get("height").unwrap_or(0);
             }
             gst::PadProbeReturn::Ok
         });
         p.set_state(gst::State::Playing).unwrap();
-        let _ = p.bus().unwrap().timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos, gst::MessageType::Error]);
+        let _ = p.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(10),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
         p.set_state(gst::State::Null).unwrap();
         let c = *count.lock().unwrap();
         c
     }
 
     /// Starts a test-source recording on a fresh main context and runs `body`.
-    fn with_recording(crop: Crop, body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path)) {
+    fn with_recording(
+        crop: Crop,
+        body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path),
+    ) {
         gst::init().unwrap();
         let ctx = glib::MainContext::new();
         ctx.with_thread_default(|| {
@@ -353,7 +385,10 @@ mod tests {
             let events: Events = Rc::new(RefCell::new(Vec::new()));
             let ev = events.clone();
             let rec = Recorder::start(
-                Source::Test { width: 640, height: 360 },
+                Source::Test {
+                    width: 640,
+                    height: 360,
+                },
                 (640, 360),
                 crop,
                 pick_installed().unwrap(),
@@ -366,7 +401,12 @@ mod tests {
         .unwrap();
     }
 
-    const FULL: Crop = Crop { x: 0, y: 0, w: 640, h: 360 };
+    const FULL: Crop = Crop {
+        x: 0,
+        y: 0,
+        w: 640,
+        h: 360,
+    };
 
     #[test]
     fn records_test_source_to_decodable_mkv() {
@@ -375,7 +415,10 @@ mod tests {
             assert_eq!(ev.borrow().first(), Some(&RecorderEvent::Started));
             rec.stop();
             run_until(ctx, Duration::from_secs(10), || finished(ev));
-            assert_eq!(ev.borrow().last(), Some(&RecorderEvent::Finished(Ok(out.to_path_buf()))));
+            assert_eq!(
+                ev.borrow().last(),
+                Some(&RecorderEvent::Finished(Ok(out.to_path_buf())))
+            );
             let (frames, w, h) = decode(out);
             assert!(frames >= 45, "only {frames} frames");
             assert_eq!((w, h), (640, 360));
@@ -384,13 +427,21 @@ mod tests {
 
     #[test]
     fn crop_meta_sets_output_size() {
-        with_recording(Crop { x: 160, y: 90, w: 320, h: 180 }, |ctx, rec, ev, out| {
-            run_until(ctx, Duration::from_secs(1), || false);
-            rec.stop();
-            run_until(ctx, Duration::from_secs(10), || finished(ev));
-            let (_, w, h) = decode(out);
-            assert_eq!((w, h), (320, 180));
-        });
+        with_recording(
+            Crop {
+                x: 160,
+                y: 90,
+                w: 320,
+                h: 180,
+            },
+            |ctx, rec, ev, out| {
+                run_until(ctx, Duration::from_secs(1), || false);
+                rec.stop();
+                run_until(ctx, Duration::from_secs(10), || finished(ev));
+                let (_, w, h) = decode(out);
+                assert_eq!((w, h), (320, 180));
+            },
+        );
     }
 
     #[test]
@@ -401,7 +452,10 @@ mod tests {
             run_until(ctx, Duration::from_secs(10), || finished(ev));
             let events = ev.borrow();
             assert!(events.contains(&RecorderEvent::SourceEnded), "{events:?}");
-            assert_eq!(events.last(), Some(&RecorderEvent::Finished(Ok(out.to_path_buf()))));
+            assert_eq!(
+                events.last(),
+                Some(&RecorderEvent::Finished(Ok(out.to_path_buf())))
+            );
             drop(events);
             assert!(decode(out).0 >= 15);
         });
@@ -424,7 +478,11 @@ mod tests {
             rec.stop();
             rec.stop();
             run_until(ctx, Duration::from_secs(10), || finished(ev));
-            let n = ev.borrow().iter().filter(|e| matches!(e, RecorderEvent::Finished(_))).count();
+            let n = ev
+                .borrow()
+                .iter()
+                .filter(|e| matches!(e, RecorderEvent::Finished(_)))
+                .count();
             assert_eq!(n, 1);
         });
     }
