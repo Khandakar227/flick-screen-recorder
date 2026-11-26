@@ -15,7 +15,7 @@ use crate::selection::{DragKind, Handle, SavedSelection, SelectionModel};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptureTarget {
@@ -249,69 +249,8 @@ impl Overlay {
             decorations: Vec::new(),
         };
 
-        let weak = overlay.state();
-        let on_source: Rc<dyn Fn(Source)> = Rc::new(move |s| {
-            if let Some(st) = weak.upgrade() {
-                apply_source(&st, s);
-            }
-        });
-        let weak = overlay.state();
-        let cmd = on_command.clone();
-        let on_capture: Rc<dyn Fn()> = Rc::new(move || {
-            let Some(st) = weak.upgrade() else { return };
-            let command = st.borrow().capture();
-            cmd(command);
-        });
-        let cmd = on_command.clone();
-        let on_close: Rc<dyn Fn()> = Rc::new(move || cmd(UiCommand::Cancel));
-        let weak = overlay.state();
-        let on_mode: Rc<dyn Fn(Mode)> = Rc::new(move |m| {
-            if let Some(st) = weak.upgrade() {
-                apply_mode(&st, m);
-            }
-        });
-        let weak = overlay.state();
-        let on_pointer: Rc<dyn Fn(bool)> = Rc::new(move |p| {
-            if let Some(st) = weak.upgrade() {
-                apply_pointer(&st, p);
-            }
-        });
-        let weak = overlay.state();
-        let on_desktop_audio: Rc<dyn Fn(bool)> = Rc::new(move |on| {
-            if let Some(st) = weak.upgrade() {
-                apply_desktop_audio(&st, on);
-            }
-        });
-        let weak = overlay.state();
-        let on_mic: Rc<dyn Fn(bool)> = Rc::new(move |on| {
-            if let Some(st) = weak.upgrade() {
-                apply_mic(&st, on, None);
-            }
-        });
-        let weak = overlay.state();
-        let on_mic_device: Rc<dyn Fn(MicChoice)> = Rc::new(move |device| {
-            if let Some(st) = weak.upgrade() {
-                apply_mic(&st, true, Some(device));
-            }
-        });
-        let panel = Rc::new(Panel::new(PanelActions {
-            source: on_source,
-            capture: on_capture,
-            close: on_close,
-            mode: on_mode,
-            pointer: on_pointer,
-            desktop_audio: on_desktop_audio,
-            mic: on_mic,
-            mic_device: on_mic_device,
-        }));
-        panel.set_mode(mode);
-        panel.set_pointer(pointer);
-        {
-            let s = overlay.state.borrow();
-            panel.set_audio(s.desktop_audio, s.mic, &s.mic_device);
-        }
+        let panel = build_panel(&overlay.state, &on_command);
         overlay.add_decoration(&panel.widget());
-        overlay.state.borrow_mut().panel = Some(panel);
         // Present the panel window last so it ends up with keyboard focus.
         for (i, w) in overlay.windows.iter().enumerate() {
             if i != PANEL_MONITOR {
@@ -344,10 +283,6 @@ impl Overlay {
         }
     }
 
-    pub(crate) fn state(&self) -> Weak<RefCell<OverlayState>> {
-        Rc::downgrade(&self.state)
-    }
-
     pub fn saved_selection(&self) -> Option<SavedSelection> {
         let s = self.state.borrow();
         let m = s.layout.monitors.get(s.sel_monitor)?;
@@ -372,6 +307,83 @@ impl Overlay {
         }
         self.state.borrow_mut().canvases.clear();
     }
+}
+
+/// Builds the bottom panel, wired to the overlay state, showing its current
+/// mode, pointer and sound choice, and keeps it in the state.
+fn build_panel(state: &Rc<RefCell<OverlayState>>, on_command: &Rc<dyn Fn(UiCommand)>) -> Rc<Panel> {
+    let weak = Rc::downgrade(state);
+    let on_source: Rc<dyn Fn(Source)> = Rc::new(move |s| {
+        if let Some(st) = weak.upgrade() {
+            apply_source(&st, s);
+        }
+    });
+    let weak = Rc::downgrade(state);
+    let cmd = on_command.clone();
+    let on_capture: Rc<dyn Fn()> = Rc::new(move || {
+        let Some(st) = weak.upgrade() else { return };
+        let command = st.borrow().capture();
+        cmd(command);
+    });
+    let cmd = on_command.clone();
+    let on_close: Rc<dyn Fn()> = Rc::new(move || cmd(UiCommand::Cancel));
+    let weak = Rc::downgrade(state);
+    let on_mode: Rc<dyn Fn(Mode)> = Rc::new(move |m| {
+        if let Some(st) = weak.upgrade() {
+            apply_mode(&st, m);
+        }
+    });
+    let weak = Rc::downgrade(state);
+    let on_pointer: Rc<dyn Fn(bool)> = Rc::new(move |p| {
+        if let Some(st) = weak.upgrade() {
+            apply_pointer(&st, p);
+        }
+    });
+    let weak = Rc::downgrade(state);
+    let on_desktop_audio: Rc<dyn Fn(bool)> = Rc::new(move |on| {
+        if let Some(st) = weak.upgrade() {
+            apply_desktop_audio(&st, on);
+        }
+    });
+    let weak = Rc::downgrade(state);
+    let on_mic: Rc<dyn Fn(bool)> = Rc::new(move |on| {
+        if let Some(st) = weak.upgrade() {
+            apply_mic(&st, on, None);
+        }
+    });
+    let weak = Rc::downgrade(state);
+    let on_mic_device: Rc<dyn Fn(MicChoice)> = Rc::new(move |device| {
+        if let Some(st) = weak.upgrade() {
+            apply_mic(&st, true, Some(device));
+        }
+    });
+    let panel = Rc::new(Panel::new(PanelActions {
+        source: on_source,
+        capture: on_capture,
+        close: on_close,
+        mode: on_mode,
+        pointer: on_pointer,
+        desktop_audio: on_desktop_audio,
+        mic: on_mic,
+        mic_device: on_mic_device,
+    }));
+    // Setting a toggle fires its handler, which borrows the state mutably, so
+    // no borrow may be held while the panel is updated.
+    let (mode, pointer, desktop, mic, device) = {
+        let s = state.borrow();
+        (
+            s.mode,
+            s.pointer,
+            s.desktop_audio,
+            s.mic,
+            s.mic_device.clone(),
+        )
+    };
+    panel.set_mode(mode);
+    panel.set_pointer(pointer);
+    panel.set_audio(desktop, mic, &device);
+    state.borrow_mut().panel = Some(panel.clone());
+    panel
 }
 
 /// Switches between Selection and Screen and lets the panel know.
@@ -641,6 +653,90 @@ fn attach_input(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// The overlay's state for one 64×64 monitor, set up as `Overlay::show` does.
+    fn test_state(mode: Mode, pointer: bool, audio: AudioChoice) -> Rc<RefCell<OverlayState>> {
+        let image = RgbaImage {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+        };
+        let texture = gdk::MemoryTexture::new(
+            1,
+            1,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from(&image.data[..]),
+            4,
+        )
+        .upcast();
+        let bounds = Rect::new(0.0, 0.0, 64.0, 64.0);
+        Rc::new(RefCell::new(OverlayState {
+            layout: Layout {
+                monitors: vec![Monitor {
+                    connector: "TEST-1".into(),
+                    logical: bounds,
+                    scale: 1.0,
+                }],
+            },
+            source: Source::Selection,
+            sel_monitor: 0,
+            screen_monitor: 0,
+            model: SelectionModel::new(bounds, None),
+            frozen: Rc::new(Frozen {
+                image: Rc::new(image),
+                texture,
+            }),
+            closing: false,
+            has_been_active: false,
+            canvases: Vec::new(),
+            mode,
+            pointer,
+            desktop_audio: audio.desktop,
+            mic: audio.mic.is_some(),
+            mic_device: audio.mic.unwrap_or(MicChoice::Default),
+            panel: None,
+        }))
+    }
+
+    /// Opening the overlay with sound on used to abort Flick: the panel's
+    /// toggles fired their handlers while the state was still borrowed.
+    /// (One test: GTK may only be initialised from one thread.)
+    #[test]
+    fn panel_opens_showing_the_remembered_choices() {
+        gtk::init().expect("GTK needs the session's display");
+        let on_command: Rc<dyn Fn(UiCommand)> = Rc::new(|_| {});
+
+        // Print: screenshot mode, desktop sound remembered as on.
+        let audio = AudioChoice {
+            desktop: true,
+            mic: None,
+        };
+        let state = test_state(Mode::Screenshot, false, audio);
+        let panel = build_panel(&state, &on_command);
+        assert!(state
+            .borrow()
+            .panel
+            .as_ref()
+            .is_some_and(|p| Rc::ptr_eq(p, &panel)));
+        assert_eq!(panel.shown(), (Mode::Screenshot, false, true, false));
+        let s = state.borrow();
+        assert_eq!((s.desktop_audio, s.mic), (true, false));
+        drop(s);
+
+        // Record mode with the pointer, desktop sound and mic all on.
+        let audio = AudioChoice {
+            desktop: true,
+            mic: Some(MicChoice::Default),
+        };
+        let state = test_state(Mode::Record, true, audio);
+        let panel = build_panel(&state, &on_command);
+        assert_eq!(panel.shown(), (Mode::Record, true, true, true));
+        let s = state.borrow();
+        assert_eq!(
+            (s.mode, s.pointer, s.desktop_audio, s.mic),
+            (Mode::Record, true, true, true)
+        );
+    }
 
     #[test]
     fn outside_close_cancels_and_lets_window_close() {

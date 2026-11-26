@@ -242,6 +242,22 @@ impl Panel {
     pub fn menu_open(&self) -> bool {
         self.mic_menu.is_active()
     }
+
+    /// What the panel shows: mode, Show Pointer, desktop sound, mic.
+    #[cfg(test)]
+    pub fn shown(&self) -> (Mode, bool, bool, bool) {
+        let mode = if self.video.is_active() {
+            Mode::Record
+        } else {
+            Mode::Screenshot
+        };
+        (
+            mode,
+            self.pointer.is_active(),
+            self.desktop_audio.is_active(),
+            self.mic.is_active(),
+        )
+    }
 }
 
 /// The ▾ next to the mic: "Default microphone" and each connected mic,
