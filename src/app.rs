@@ -402,7 +402,7 @@ fn finish_recording(app: &adw::Application, st: &Shared, result: Result<PathBuf,
     let (app, st) = (app.clone(), st.clone());
     glib::MainContext::default().spawn_local(async move {
         let out = mp4.clone();
-        let remuxed = gio::spawn_blocking(move || remux(&mkv, &out))
+        let remuxed = gio::spawn_blocking(move || remux(&mkv, &out, false))
             .await
             .unwrap_or_else(|_| Err("Couldn't finish the recording.".into()));
         timing::mark("finalized");

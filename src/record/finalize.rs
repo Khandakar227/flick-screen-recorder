@@ -10,8 +10,8 @@ use std::path::Path;
 const REMUX_TIMEOUT_S: u64 = 300;
 
 /// Blocking: run with `gio::spawn_blocking`.
-pub fn remux(mkv: &Path, mp4: &Path) -> Result<(), String> {
-    let result = run_remux(mkv, mp4);
+pub fn remux(mkv: &Path, mp4: &Path, has_audio: bool) -> Result<(), String> {
+    let result = run_remux(mkv, mp4, has_audio);
     match &result {
         Ok(()) => {
             if let Err(e) = std::fs::remove_file(mkv) {
@@ -25,8 +25,8 @@ pub fn remux(mkv: &Path, mp4: &Path) -> Result<(), String> {
     result
 }
 
-fn run_remux(mkv: &Path, mp4: &Path) -> Result<(), String> {
-    let pipeline = gst::parse::launch(&remux_description(mkv, mp4)?)
+fn run_remux(mkv: &Path, mp4: &Path, has_audio: bool) -> Result<(), String> {
+    let pipeline = gst::parse::launch(&remux_description(mkv, mp4, has_audio)?)
         .map_err(|e| format!("Couldn't finish the recording: {e}"))?;
     pipeline
         .set_state(gst::State::Playing)
@@ -100,7 +100,7 @@ mod tests {
             "videotestsrc num-buffers=60 ! video/x-raw,width=320,height=240,framerate=30/1 ! x264enc ! h264parse ! matroskamux ! filesink location=\"{}\"",
             mkv.display()
         ));
-        remux(&mkv, &mp4).unwrap();
+        remux(&mkv, &mp4, false).unwrap();
         assert_eq!(count_mp4_frames(&mp4), 60);
         assert!(!mkv.exists());
     }
@@ -111,7 +111,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let (mkv, mp4) = (t.path().join("bad.mkv"), t.path().join("bad.mp4"));
         std::fs::write(&mkv, b"not a matroska file").unwrap();
-        assert!(remux(&mkv, &mp4).is_err());
+        assert!(remux(&mkv, &mp4, false).is_err());
         assert!(mkv.exists());
         assert!(!mp4.exists());
     }

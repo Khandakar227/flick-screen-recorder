@@ -46,7 +46,10 @@ pub struct AudioPlan {
 pub fn mic_target(choice: &MicChoice, inputs: &[AudioInput]) -> Option<String> {
     match choice {
         MicChoice::Default => None,
-        MicChoice::Device(name) => inputs.iter().any(|i| &i.node_name == name).then(|| name.clone()),
+        MicChoice::Device(name) => inputs
+            .iter()
+            .any(|i| &i.node_name == name)
+            .then(|| name.clone()),
     }
 }
 
@@ -62,7 +65,11 @@ pub fn installed_aac_encoder() -> Option<&'static str> {
 
 /// The recording's audio, or `None` for a video-only recording (nothing
 /// chosen, or no AAC encoder installed).
-pub fn plan(choice: &AudioChoice, inputs: &[AudioInput], encoder: Option<&'static str>) -> Option<AudioPlan> {
+pub fn plan(
+    choice: &AudioChoice,
+    inputs: &[AudioInput],
+    encoder: Option<&'static str>,
+) -> Option<AudioPlan> {
     if !choice.desktop && choice.mic.is_none() {
         return None;
     }
@@ -86,7 +93,9 @@ pub fn list_inputs() -> Vec<AudioInput> {
         .filter_map(|d| {
             let props = d.properties()?;
             let node_name = props.get::<String>("node.name").ok()?;
-            let label = props.get::<String>("node.description").unwrap_or_else(|_| d.display_name().to_string());
+            let label = props
+                .get::<String>("node.description")
+                .unwrap_or_else(|_| d.display_name().to_string());
             Some(AudioInput { node_name, label })
         })
         .collect();
@@ -99,17 +108,29 @@ mod tests {
     use super::*;
 
     fn builtin() -> AudioInput {
-        AudioInput { node_name: "alsa_input.builtin".into(), label: "Built-in Audio".into() }
+        AudioInput {
+            node_name: "alsa_input.builtin".into(),
+            label: "Built-in Audio".into(),
+        }
     }
 
     #[test]
     fn mic_target_keeps_present_device() {
-        assert_eq!(mic_target(&MicChoice::Device("alsa_input.builtin".into()), &[builtin()]), Some("alsa_input.builtin".into()));
+        assert_eq!(
+            mic_target(
+                &MicChoice::Device("alsa_input.builtin".into()),
+                &[builtin()]
+            ),
+            Some("alsa_input.builtin".into())
+        );
     }
 
     #[test]
     fn missing_remembered_mic_falls_back_to_default() {
-        assert_eq!(mic_target(&MicChoice::Device("usb".into()), &[builtin()]), None);
+        assert_eq!(
+            mic_target(&MicChoice::Device("usb".into()), &[builtin()]),
+            None
+        );
     }
 
     #[test]
@@ -119,7 +140,10 @@ mod tests {
 
     #[test]
     fn aac_encoder_prefers_avenc() {
-        assert_eq!(aac_encoder(&|n| matches!(n, "avenc_aac" | "voaacenc")), Some("avenc_aac"));
+        assert_eq!(
+            aac_encoder(&|n| matches!(n, "avenc_aac" | "voaacenc")),
+            Some("avenc_aac")
+        );
     }
 
     #[test]
@@ -134,31 +158,51 @@ mod tests {
 
     #[test]
     fn plan_none_when_both_off() {
-        let choice = AudioChoice { desktop: false, mic: None };
+        let choice = AudioChoice {
+            desktop: false,
+            mic: None,
+        };
         assert_eq!(plan(&choice, &[builtin()], Some("avenc_aac")), None);
     }
 
     #[test]
     fn plan_none_without_encoder() {
-        let choice = AudioChoice { desktop: true, mic: Some(MicChoice::Default) };
+        let choice = AudioChoice {
+            desktop: true,
+            mic: Some(MicChoice::Default),
+        };
         assert_eq!(plan(&choice, &[builtin()], None), None);
     }
 
     #[test]
     fn plan_desktop_only() {
-        let choice = AudioChoice { desktop: true, mic: None };
+        let choice = AudioChoice {
+            desktop: true,
+            mic: None,
+        };
         assert_eq!(
             plan(&choice, &[builtin()], Some("avenc_aac")),
-            Some(AudioPlan { desktop: true, mic: None, encoder: "avenc_aac" })
+            Some(AudioPlan {
+                desktop: true,
+                mic: None,
+                encoder: "avenc_aac"
+            })
         );
     }
 
     #[test]
     fn plan_pinned_mic() {
-        let choice = AudioChoice { desktop: false, mic: Some(MicChoice::Device("alsa_input.builtin".into())) };
+        let choice = AudioChoice {
+            desktop: false,
+            mic: Some(MicChoice::Device("alsa_input.builtin".into())),
+        };
         assert_eq!(
             plan(&choice, &[builtin()], Some("voaacenc")),
-            Some(AudioPlan { desktop: false, mic: Some(Some("alsa_input.builtin".into())), encoder: "voaacenc" })
+            Some(AudioPlan {
+                desktop: false,
+                mic: Some(Some("alsa_input.builtin".into())),
+                encoder: "voaacenc"
+            })
         );
     }
 }

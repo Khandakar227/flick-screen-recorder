@@ -118,7 +118,7 @@ impl Recorder {
         out_mkv: PathBuf,
         on_event: Rc<dyn Fn(RecorderEvent)>,
     ) -> Result<Recorder, String> {
-        let encode = launch(&encode_description(encoder, stream, crop, &out_mkv)?)?;
+        let encode = launch(&encode_description(encoder, stream, crop, &out_mkv, None)?)?;
         let (source_desc, fd) = match source {
             Source::ScreenShare { fd, node } => {
                 (source_description(fd.as_raw_fd(), node), Some(fd))
