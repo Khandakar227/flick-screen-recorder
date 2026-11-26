@@ -97,7 +97,10 @@ impl Controller {
             (Starting, Event::RecordingFailed(m)) => (Idle, vec![NotifyError(m), ReleaseMemory]),
             (
                 Recording,
-                Event::RecordRequested | Event::StopRequested | Event::RecordingFailed(_),
+                Event::ScreenshotRequested
+                | Event::RecordRequested
+                | Event::StopRequested
+                | Event::RecordingFailed(_),
             ) => (Stopping, vec![StopRecording]),
             (Stopping, Event::RecordingFinished(Ok(p))) => {
                 (Idle, vec![NotifyRecorded(p), ReleaseMemory])
@@ -342,10 +345,25 @@ mod tests {
     }
 
     #[test]
-    fn print_while_recording_is_ignored() {
+    fn print_while_recording_stops() {
         let mut c = recording();
+        assert_eq!(
+            c.handle(Event::ScreenshotRequested),
+            vec![Effect::StopRecording]
+        );
+        assert_eq!(c.state(), State::Stopping);
+    }
+
+    #[test]
+    fn print_while_starting_or_stopping_is_ignored() {
+        let mut c = selecting(Mode::Record);
+        c.handle(Event::Capture(Mode::Record));
         assert_eq!(c.handle(Event::ScreenshotRequested), vec![]);
-        assert_eq!(c.state(), State::Recording);
+        assert_eq!(c.state(), State::Starting);
+        c.handle(Event::RecordingStarted);
+        c.handle(Event::ScreenshotRequested);
+        assert_eq!(c.handle(Event::ScreenshotRequested), vec![]);
+        assert_eq!(c.state(), State::Stopping);
     }
 
     #[test]

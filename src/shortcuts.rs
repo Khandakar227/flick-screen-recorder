@@ -44,6 +44,8 @@ pub const SCREENSHOT: ShortcutSpec = ShortcutSpec {
     gnome_key: "show-screenshot-ui",
 };
 
+/// Shift+Ctrl+Alt+R. A short-lived build took this key too; Flick now only
+/// gives it back (`drop_record_key`). Print, then V, records instead.
 pub const RECORD: ShortcutSpec = ShortcutSpec {
     id: "flick-record",
     name: "Flick: Record Screen",
@@ -52,8 +54,9 @@ pub const RECORD: ShortcutSpec = ShortcutSpec {
     gnome_key: "show-screen-recording-ui",
 };
 
-/// Every key Flick takes over: Print and Shift+Ctrl+Alt+R.
-pub const ALL: [ShortcutSpec; 2] = [SCREENSHOT, RECORD];
+/// The keys Flick takes over: Print only. Print opens Flick; V there records,
+/// and Print stops a running recording.
+pub const TAKEN: [ShortcutSpec; 1] = [SCREENSHOT];
 
 /// The few GSettings operations Flick needs; faked in tests.
 pub trait KeySettings {
@@ -212,6 +215,29 @@ pub fn restore(s: &dyn KeySettings, saved: &SavedShortcuts, specs: &[ShortcutSpe
             _ => s.reset(SHELL_KEYS, None, sp.gnome_key),
         }
     }
+}
+
+/// Gives Shift+Ctrl+Alt+R back to GNOME if an earlier Flick took it, and
+/// refreshes Print's command so its fallback no longer mentions that key.
+/// Returns the updated saved originals, or `None` if there was nothing to do.
+pub fn drop_record_key(
+    s: &dyn KeySettings,
+    exe: &Path,
+    saved: &SavedShortcuts,
+) -> Option<SavedShortcuts> {
+    if !is_installed(s, &[RECORD]) {
+        return None;
+    }
+    restore(s, saved, &[RECORD]);
+    let mut saved = saved.clone();
+    saved.originals.remove(RECORD.gnome_key);
+    if is_installed(s, &TAKEN) {
+        match install(s, exe, &TAKEN, Some(&saved)) {
+            Ok(updated) => saved = updated,
+            Err(e) => eprintln!("flick: can't refresh the Print shortcut: {e}"),
+        }
+    }
+    Some(saved)
 }
 
 #[cfg(test)]
@@ -425,7 +451,8 @@ mod tests {
     const OURS_RECORD: &str =
         "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flick-record/";
 
-    fn fake_with_record_default() -> FakeKeySettings {
+    /// An install from the short-lived build that also took Shift+Ctrl+Alt+R.
+    fn legacy_install() -> (FakeKeySettings, SavedShortcuts) {
         let s = fake();
         s.set_strv(
             SHELL_KEYS,
@@ -433,68 +460,47 @@ mod tests {
             "show-screen-recording-ui",
             &["<Ctrl><Shift><Alt>R".to_string()],
         );
-        s
+        let saved = install(&s, Path::new(EXE), &[SCREENSHOT, RECORD], None).unwrap();
+        (s, saved)
     }
 
     #[test]
-    fn install_both_takes_over_print_and_record() {
-        let s = fake_with_record_default();
-        let saved = install(&s, Path::new(EXE), &ALL, None).unwrap();
+    fn flick_takes_print_only() {
+        assert_eq!(TAKEN, [SCREENSHOT]);
+    }
+
+    #[test]
+    fn dropping_the_record_key_gives_it_back_and_keeps_print() {
+        let (s, saved) = legacy_install();
+        let saved = drop_record_key(&s, Path::new(EXE), &saved).unwrap();
+        assert_eq!(
+            s.get_strv(SHELL_KEYS, None, "show-screen-recording-ui"),
+            vec!["<Ctrl><Shift><Alt>R".to_string()]
+        );
         assert_eq!(
             s.get_strv(SHELL_KEYS, None, "show-screenshot-ui"),
             Vec::<String>::new()
         );
         assert_eq!(
-            s.get_strv(SHELL_KEYS, None, "show-screen-recording-ui"),
-            Vec::<String>::new()
-        );
-        assert_eq!(
             s.get_strv(MEDIA_KEYS, None, "custom-keybindings"),
-            vec![
-                THEIRS.to_string(),
-                OURS.to_string(),
-                OURS_RECORD.to_string()
-            ]
+            vec![THEIRS.to_string(), OURS.to_string()]
         );
+        assert!(!saved.originals.contains_key("show-screen-recording-ui"));
         assert_eq!(
-            saved.originals["show-screen-recording-ui"],
-            vec!["<Ctrl><Shift><Alt>R".to_string()]
-        );
-        assert_eq!(
-            s.string(CUSTOM_SCHEMA, Some(OURS_RECORD), "binding"),
-            "<Ctrl><Shift><Alt>R"
-        );
-        assert!(s
-            .string(CUSTOM_SCHEMA, Some(OURS_RECORD), "command")
-            .contains("exec \"/home/u/.local/bin/flick\" --record;"));
-    }
-
-    #[test]
-    fn command_fallback_resets_both_keys() {
-        let cmd = command_for(Path::new(EXE), &SCREENSHOT, &ALL).unwrap();
-        let fallback = cmd.split_once("; ").unwrap().1;
-        assert_eq!(
-            fallback,
-            "gsettings reset org.gnome.shell.keybindings show-screenshot-ui; \
-gsettings reset org.gnome.shell.keybindings show-screen-recording-ui; \
-gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flick-screenshot/ binding \"\"; \
-gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flick-record/ binding \"\"'"
-        );
-    }
-
-    #[test]
-    fn extending_an_old_install_keeps_prints_original() {
-        let s = fake_with_record_default();
-        let first = install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
-        let both = install(&s, Path::new(EXE), &ALL, Some(&first)).unwrap();
-        assert_eq!(
-            both.originals["show-screenshot-ui"],
+            saved.originals["show-screenshot-ui"],
             vec!["Print".to_string()]
         );
-        assert_eq!(
-            both.originals["show-screen-recording-ui"],
-            vec!["<Ctrl><Shift><Alt>R".to_string()]
-        );
-        assert!(is_installed(&s, &[RECORD]));
+        // Print's command no longer mentions the record key in its fallback.
+        assert!(!s
+            .string(CUSTOM_SCHEMA, Some(OURS), "command")
+            .contains("show-screen-recording-ui"));
+        assert_eq!(s.string(CUSTOM_SCHEMA, Some(OURS_RECORD), "binding"), "");
+    }
+
+    #[test]
+    fn dropping_the_record_key_is_a_no_op_when_absent() {
+        let s = fake();
+        let saved = install(&s, Path::new(EXE), &TAKEN, None).unwrap();
+        assert_eq!(drop_record_key(&s, Path::new(EXE), &saved), None);
     }
 }

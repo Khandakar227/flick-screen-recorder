@@ -36,7 +36,7 @@ Flick should feel like GNOME's tool and record like a lean OBS.
 |---|---|
 | GTK4 via gtk4-rs. The overlay and panel are custom-styled to match GNOME Shell; libadwaita is only for the settings and first-run windows | Native on GNOME, handles Wayland and fractional scaling, has Rust bindings |
 | Flick stays running in the background with no window | The panel appears instantly, and copied screenshots stay pasteable (on Wayland the copying app must stay alive) |
-| Shortcuts: offer to take over **Print** and **Shift+Ctrl+Alt+R** on first run. GNOME's own bindings come back when you switch this off in Settings; if Flick is uninstalled, the first Print press resets them (§5.6) | Same muscle memory as GNOME. GNOME 46 has no shortcuts portal |
+| Shortcuts: offer to take over **Print** on first run (the user dropped Shift+Ctrl+Alt+R on 2026-11-26: Print, then V, records, and Print stops a recording). GNOME's own bindings come back when you switch this off in Settings; if Flick is uninstalled, the first Print press resets them (§5.6) | Same muscle memory as GNOME. GNOME 46 has no shortcuts portal |
 | Recording is written as MKV, then turned into MP4 the moment you stop (remux, no re-encode) | A crash or power loss never loses the recording |
 | GStreamer for the recording pipeline | See Approaches |
 | Flick reads the PipeWire stream itself instead of using GStreamer's `pipewiresrc` | `pipewiresrc` drops cursor metadata (checked on your machine), and the effects need it in sync with every frame |
@@ -196,11 +196,11 @@ Pressing Print dims the screen and shows the panel at the bottom of the primary 
 
 ### 5.4 Recording flow
 
-1. Shift+Ctrl+Alt+R, or V in the panel, opens the overlay in record mode. Like screenshot mode, it's drawn over a **frozen** frame grabbed through the remembered screen share (~60 ms). GNOME 46 draws nothing behind a fullscreen window, so a live see-through overlay isn't possible (spike S5b).
+1. Print, then V in the panel, switches the overlay to record mode (`flick --record` opens it there directly; there's no record hotkey, the user's choice on 2026-11-26). Like screenshot mode, it's drawn over a **frozen** frame grabbed through the remembered screen share (~60 ms). GNOME 46 draws nothing behind a fullscreen window, so a live see-through overlay isn't possible (spike S5b).
 2. Adjust the selection and toggles (Show Pointer now; mic, desktop audio and effects in later phases), then press Enter.
 3. The overlay closes. After 50 ms, so the overlay is gone from the screen, Flick starts a new screen share (~30 ms with the restore token) and records from its first frame. GNOME's orange sharing pill is in the top bar for as long as the recording runs.
 4. Any of these stops the recording:
-   - pressing Shift+Ctrl+Alt+R again
+   - pressing Print
    - using GNOME's own "Stop sharing" in that pill
    - clicking the top-bar indicator (from the add-on, Phase 4)
 5. On stop, Flick closes the MKV and remuxes it into `~/Videos/Screencasts/Screencast from YYYY-MM-DD HH-MM-SS.mp4`. A notification "Screencast recorded" offers **Show in Files**, and clicking it opens the video.
@@ -226,7 +226,7 @@ Pressing Print dims the screen and shows the panel at the bottom of the primary 
 ### 5.6 First run
 
 One welcome window with two choices, then done:
-1. "Use **Print** and **Shift+Ctrl+Alt+R** for Flick?" Recommended: yes. GNOME's own bindings come back when you switch this off in Settings. Removing a `.deb` can't change per-user settings, so the shortcut's command handles it: if Flick is gone, the first Print press resets GNOME's bindings and the next press opens GNOME's tool.
+1. "Use **Print** for Flick?" Recommended: yes. GNOME's own bindings come back when you switch this off in Settings. Removing a `.deb` can't change per-user settings, so the shortcut's command handles it: if Flick is gone, the first Print press resets GNOME's bindings and the next press opens GNOME's tool.
 2. Flick turns on its GNOME add-on, which brings click highlights, the top-bar timer and Window screenshots. It takes effect after the next logout and login. You can skip it; §6.6 lists what changes.
 
 After that, GNOME shows its screen picker once, on the first screenshot or recording. The choice is remembered. The mic needs no permission dialog outside Flatpak.
@@ -411,7 +411,7 @@ any ──error──▶ Idle + notification
   - disk full
   - device unplugged
 - The UI only sends requests; the controller owns every transition.
-- Print while recording is ignored silently. A notice banner would be recorded.
+- Print while recording stops the recording (no separate record hotkey).
 
 ### 6.8 Failure handling
 
@@ -493,7 +493,7 @@ Split into more crates only if a real boundary appears.
 **Phase 2: Recording (video)**
 - Spike S2 done (§6.2 "Phase 2 as built").
 - Record mode on the frozen overlay; a new screen share starts after the overlay closes; GNOME draws the pointer (Show Pointer picks embedded or hidden). Flick drawing it from metadata moves to Phase 4 with the effects.
-- Constant frame rate; MKV → MP4; stop by hotkey or GNOME's indicator; the failure cases in §6.8; record-mode panel; Shift+Ctrl+Alt+R joins Print in the shortcut takeover.
+- Constant frame rate; MKV → MP4; stop by Print or GNOME's indicator; the failure cases in §6.8; record-mode panel. No separate record hotkey (user, 2026-11-26).
 - *Done when* a 10-minute 1080p30 recording meets §7, plays in Firefox, Chrome and VLC, and killing Flick mid-recording leaves a playable file.
 
 **Phase 3: Audio**

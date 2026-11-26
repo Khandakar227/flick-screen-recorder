@@ -1,13 +1,13 @@
-//! The one-time welcome window: offers to make Print and Shift+Ctrl+Alt+R open Flick.
+//! The one-time welcome window: offers to make Print open Flick.
 
 use adw::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// Shows the window; `on_done(true)` if the user chose "Use Flick". Closing
+/// Shows the window; `on_done(true)` if the user chose "Use Print". Closing
 /// the window counts as "Not Now".
 pub fn show(app: &adw::Application, on_done: Rc<dyn Fn(bool)>) {
-    let use_print = gtk::Button::with_label("Use Flick");
+    let use_print = gtk::Button::with_label("Use Print");
     use_print.add_css_class("suggested-action");
     use_print.add_css_class("pill");
     let not_now = gtk::Button::with_label("Not Now");
@@ -20,11 +20,11 @@ pub fn show(app: &adw::Application, on_done: Rc<dyn Fn(bool)>) {
 
     let page = adw::StatusPage::builder()
         .icon_name("camera-photo-symbolic")
-        .title("Use Print and Shift+Ctrl+Alt+R for Flick?")
+        .title("Use Print for Flick?")
         .description(
-            "Print opens Flick's screenshot tool and Shift+Ctrl+Alt+R records your screen, instead of \
-             GNOME's. You can switch back any time with <tt>flick --restore-shortcuts</tt>.\n\nThe first time, \
-             GNOME asks which screen Flick may capture.",
+            "Print will open Flick instead of GNOME's screenshot tool; press V there to record your \
+             screen, and Print again to stop. You can switch back any time with \
+             <tt>flick --restore-shortcuts</tt>.\n\nThe first time, GNOME asks which screen Flick may capture.",
         )
         .child(&buttons)
         .build();

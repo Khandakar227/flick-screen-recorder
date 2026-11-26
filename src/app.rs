@@ -10,7 +10,7 @@ use crate::record::finalize::remux;
 use crate::record::recorder::{Recorder, RecorderEvent, Source as RecordSource};
 use crate::record::region::crop_for;
 use crate::selection;
-use crate::shortcuts::{self, GioKeySettings, ALL, RECORD};
+use crate::shortcuts::{self, GioKeySettings, TAKEN};
 use crate::timing;
 use crate::ui::{layout_from_display, CaptureTarget, Frozen, Overlay, UiCommand};
 use adw::prelude::*;
@@ -67,7 +67,7 @@ pub fn run() -> glib::ExitCode {
     add_flag(
         &app,
         "restore-shortcuts",
-        "Give Print and Shift+Ctrl+Alt+R back to GNOME",
+        "Give the Print key back to GNOME",
     );
     add_flag(&app, "background", "Start Flick in the background");
     add_flag(&app, "quit", "Quit the running Flick");
@@ -99,7 +99,7 @@ fn on_startup(app: &adw::Application, st: &Shared) {
         eprintln!("flick: GStreamer failed to start: {e}");
     }
     st.borrow_mut().config = config::load(&config::config_path());
-    extend_old_install(app, st);
+    give_back_record_key(st);
 
     let provider = gtk::CssProvider::new();
     provider.load_from_string(include_str!("ui/style.css"));
@@ -161,19 +161,20 @@ fn show_first_run(app: &adw::Application, st: &Shared) {
             let Some(st) = weak.upgrade() else { return };
             let mut s = st.borrow_mut();
             s.first_run_open = false;
-            if !use_print && shortcuts::is_installed(&GioKeySettings, &ALL) {
+            if !use_print && shortcuts::is_installed(&GioKeySettings, &TAKEN) {
                 // "Not Now" while an earlier "Use Print" is still in effect
                 // (e.g. the config was deleted): give Print back to GNOME.
                 let saved = s.config.shortcuts.take().unwrap_or_default();
-                shortcuts::restore(&GioKeySettings, &saved, &ALL);
+                shortcuts::restore(&GioKeySettings, &saved, &TAKEN);
             }
             if use_print {
                 let exe = std::env::current_exe().unwrap_or_default();
-                match shortcuts::install(&GioKeySettings, &exe, &ALL, s.config.shortcuts.as_ref()) {
+                match shortcuts::install(&GioKeySettings, &exe, &TAKEN, s.config.shortcuts.as_ref())
+                {
                     Ok(saved) => s.config.shortcuts = Some(saved),
                     Err(e) => notify::notify_problem(
                         &app_for_done,
-                        "Couldn't set up the shortcuts",
+                        "Couldn't set up Print",
                         &e.to_string(),
                     ),
                 }
@@ -186,30 +187,18 @@ fn show_first_run(app: &adw::Application, st: &Shared) {
     );
 }
 
-/// Installs from before recording existed took over Print only. Add
-/// Shift+Ctrl+Alt+R once, and say so.
-fn extend_old_install(app: &adw::Application, st: &Shared) {
+/// A short-lived build also took Shift+Ctrl+Alt+R; give it back to GNOME.
+fn give_back_record_key(st: &Shared) {
     let mut s = st.borrow_mut();
-    let Some(saved) = s.config.shortcuts.clone() else {
-        return;
-    };
-    if shortcuts::is_installed(&GioKeySettings, &[RECORD]) {
-        return;
-    }
+    let saved = s.config.shortcuts.clone().unwrap_or_default();
     let exe = std::env::current_exe().unwrap_or_default();
-    match shortcuts::install(&GioKeySettings, &exe, &ALL, Some(&saved)) {
-        Ok(saved) => {
-            s.config.shortcuts = Some(saved);
+    if let Some(updated) = shortcuts::drop_record_key(&GioKeySettings, &exe, &saved) {
+        if s.config.shortcuts.is_some() {
+            s.config.shortcuts = Some(updated);
             if let Err(e) = config::save(&config::config_path(), &s.config) {
                 eprintln!("flick: can't save settings: {e}");
             }
-            notify::notify_problem(
-                app,
-                "Flick",
-                "Shift+Ctrl+Alt+R now records your screen with Flick.",
-            );
         }
-        Err(e) => eprintln!("flick: can't add the record shortcut: {e}"),
     }
 }
 
@@ -217,15 +206,15 @@ fn restore_shortcuts(cmd: &gio::ApplicationCommandLine, st: &Shared) {
     let mut s = st.borrow_mut();
     let saved = s.config.shortcuts.take();
     // Check GNOME's live settings too: the config may have been deleted.
-    if saved.is_none() && !shortcuts::is_installed(&GioKeySettings, &ALL) {
+    if saved.is_none() && !shortcuts::is_installed(&GioKeySettings, &TAKEN) {
         cmd.print_literal("Nothing to restore.\n");
         return;
     }
-    shortcuts::restore(&GioKeySettings, &saved.unwrap_or_default(), &ALL);
+    shortcuts::restore(&GioKeySettings, &saved.unwrap_or_default(), &TAKEN);
     if let Err(e) = config::save(&config::config_path(), &s.config) {
         cmd.printerr_literal(&format!("flick: can't save settings: {e}\n"));
     }
-    cmd.print_literal("Restored GNOME's Print and Shift+Ctrl+Alt+R keys.\n");
+    cmd.print_literal("Restored GNOME's Print key.\n");
 }
 
 /// Feeds one event to the controller and carries out the resulting effects.

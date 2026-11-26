@@ -43,6 +43,15 @@
 - **No new long-lived processes;** everything stays inside `flick`.
 - **Every commit ends with** `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
+## Revision (2026-11-26, during Task 8's hands-on check — supersedes conflicting text below)
+
+The user dropped the Shift+Ctrl+Alt+R takeover: "Print does the same thing".
+- Flick takes **Print only** (`shortcuts::TAKEN = [SCREENSHOT]`).
+- Print, then V, records. **Print while recording stops it** (controller: `Recording + ScreenshotRequested → Stopping [StopRecording]`; Print while starting or stopping is ignored).
+- `RECORD` stays only so `drop_record_key` can give the key back to GNOME at startup, on installs from the short-lived build that took it.
+- `--record` remains for anyone who wants their own shortcut.
+- The welcome window is back to "Use Print for Flick?", mentioning V and Print-to-stop.
+
 ## Review focus
 
 Failure modes the spec implies but ordinary tests won't hit. Each one has a test in the owning task.
