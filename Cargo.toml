@@ -13,6 +13,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 gstreamer = "0.23"
 gstreamer-app = "0.23"
+gstreamer-video = "0.23"
 
 [dev-dependencies]
 tempfile = "3"
