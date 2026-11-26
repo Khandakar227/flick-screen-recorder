@@ -18,9 +18,18 @@ pub fn notify_saved(app: &adw::Application, path: Option<&Path>) {
     app.send_notification(Some(ID), &n);
 }
 
-pub fn notify_recorded(app: &adw::Application, path: &Path) {
+/// The "Screencast recorded" text; says so when sound was wanted but couldn't be encoded.
+pub fn recorded_body(no_sound: bool) -> &'static str {
+    if no_sound {
+        "Click here to view the video. Recorded without sound: no AAC encoder is installed."
+    } else {
+        "Click here to view the video."
+    }
+}
+
+pub fn notify_recorded(app: &adw::Application, path: &Path, no_sound: bool) {
     let n = gio::Notification::new("Screencast recorded");
-    n.set_body(Some("Click here to view the video."));
+    n.set_body(Some(recorded_body(no_sound)));
     let target = path.to_string_lossy().to_variant();
     n.set_default_action_and_target_value("app.open-file", Some(&target));
     n.add_button_with_target_value("Show in Files", "app.show-in-files", Some(&target));
@@ -86,4 +95,18 @@ fn show_in_files(path: &str) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_body_mentions_missing_encoder() {
+        assert_eq!(recorded_body(false), "Click here to view the video.");
+        assert_eq!(
+            recorded_body(true),
+            "Click here to view the video. Recorded without sound: no AAC encoder is installed."
+        );
+    }
 }

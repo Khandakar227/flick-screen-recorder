@@ -59,6 +59,10 @@ struct AppState {
     record_pointer: bool,
     /// Sound as chosen for the recording being started.
     record_audio: Option<AudioChoice>,
+    /// The recording has a sound track (so the MP4 gets one too).
+    recording_has_audio: bool,
+    /// Sound was wanted but no AAC encoder is installed.
+    recording_no_sound: bool,
     /// The welcome window is open.
     first_run_open: bool,
     /// A recording is being started, running or finished (for error wording).
@@ -271,7 +275,10 @@ fn run_effect(app: &adw::Application, st: &Shared, effect: Effect) {
         }
         Effect::StartRecording => start_recording(app, st),
         Effect::StopRecording => stop_recording(app, st),
-        Effect::NotifyRecorded(path) => notify::notify_recorded(app, &path),
+        Effect::NotifyRecorded(path) => {
+            let no_sound = st.borrow().recording_no_sound;
+            notify::notify_recorded(app, &path, no_sound);
+        }
     }
 }
 
@@ -310,7 +317,7 @@ fn encoder(st: &Shared) -> Option<Encoder> {
 }
 
 fn start_recording(app: &adw::Application, st: &Shared) {
-    let (frozen, layout, target, pointer) = {
+    let (frozen, layout, target, pointer, audio) = {
         let mut s = st.borrow_mut();
         s.recording_active = true;
         (
@@ -318,6 +325,7 @@ fn start_recording(app: &adw::Application, st: &Shared) {
             s.layout.take(),
             s.target.take(),
             s.record_pointer,
+            s.record_audio.take(),
         )
     };
     let (app, st) = (app.clone(), st.clone());
@@ -325,7 +333,8 @@ fn start_recording(app: &adw::Application, st: &Shared) {
     glib::timeout_add_local_once(RECORD_START_DELAY, move || {
         glib::MainContext::default().spawn_local(async move {
             let stream = frozen.map(|f| (f.image.width, f.image.height));
-            if let Err(message) = begin_recording(&app, &st, stream, layout, target, pointer).await
+            if let Err(message) =
+                begin_recording(&app, &st, stream, layout, target, pointer, audio).await
             {
                 dispatch(&app, &st, Event::RecordingFailed(message));
             }
@@ -340,11 +349,31 @@ async fn begin_recording(
     layout: Option<Layout>,
     target: Option<CaptureTarget>,
     pointer: bool,
+    audio: Option<AudioChoice>,
 ) -> Result<(), String> {
     let (Some(stream), Some(layout), Some(target)) = (stream, layout, target) else {
         return Err("Nothing to record.".into());
     };
     let encoder = encoder(st).ok_or("No H.264 encoder is installed.")?;
+    let choice = audio.unwrap_or(AudioChoice {
+        desktop: false,
+        mic: None,
+    });
+    let wants_sound = choice.desktop || choice.mic.is_some();
+    let sound = if wants_sound {
+        audio::plan(
+            &choice,
+            &audio::list_inputs(),
+            audio::installed_aac_encoder(),
+        )
+    } else {
+        None
+    };
+    {
+        let mut s = st.borrow_mut();
+        s.recording_has_audio = sound.is_some();
+        s.recording_no_sound = wants_sound && sound.is_none();
+    }
     let crop = crop_for(&target, &layout, stream.0, stream.1);
     let videos = glib::user_special_dir(glib::UserDirectory::Videos);
     let dir = screencasts_dir(videos.as_deref(), &glib::home_dir());
@@ -388,15 +417,15 @@ async fn begin_recording(
         fd,
         node: share.node,
     };
-    let recorder = match Recorder::start(source, stream, crop, encoder, None, mkv.clone(), on_event)
-    {
-        Ok(recorder) => recorder,
-        Err(e) => {
-            share.close().await;
-            let _ = std::fs::remove_file(&mkv);
-            return Err(e);
-        }
-    };
+    let recorder =
+        match Recorder::start(source, stream, crop, encoder, sound, mkv.clone(), on_event) {
+            Ok(recorder) => recorder,
+            Err(e) => {
+                share.close().await;
+                let _ = std::fs::remove_file(&mkv);
+                return Err(e);
+            }
+        };
     let skip = skip_after_share_start(share_started.elapsed());
     if !skip.is_zero() {
         recorder.skip_initial(skip);
@@ -459,11 +488,15 @@ fn finish_recording(app: &adw::Application, st: &Shared, result: Result<PathBuf,
         return;
     }
     // Save what was written (even after a failure), then report once.
-    st.borrow_mut().finalizing = true;
+    let has_audio = {
+        let mut s = st.borrow_mut();
+        s.finalizing = true;
+        s.recording_has_audio
+    };
     let (app, st) = (app.clone(), st.clone());
     glib::MainContext::default().spawn_local(async move {
         let out = mp4.clone();
-        let remuxed = gio::spawn_blocking(move || remux(&mkv, &out, false))
+        let remuxed = gio::spawn_blocking(move || remux(&mkv, &out, has_audio))
             .await
             .unwrap_or_else(|_| Err("Couldn't finish the recording.".into()));
         timing::mark("finalized");
