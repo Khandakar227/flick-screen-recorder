@@ -34,6 +34,8 @@ fn on_startup(app: &adw::Application) {
     // Keep running with no windows; `--quit` ends the process.
     std::mem::forget(app.hold());
 
+    crate::notify::register_actions(app);
+
     let provider = gtk::CssProvider::new();
     provider.load_from_string(include_str!("ui/style.css"));
     if let Some(display) = gdk::Display::default() {
