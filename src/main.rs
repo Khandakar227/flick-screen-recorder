@@ -9,6 +9,7 @@ mod mem;
 mod notify;
 mod output;
 mod portal;
+mod record;
 mod selection;
 mod shortcuts;
 mod sound;
