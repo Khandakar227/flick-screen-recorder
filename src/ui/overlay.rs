@@ -155,6 +155,8 @@ pub struct Overlay {
 }
 
 impl Overlay {
+    // The overlay's whole starting state; grouping it would only add a struct.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         app: &adw::Application,
         frozen: Rc<Frozen>,

@@ -27,6 +27,7 @@ pub fn source_description(fd: i32, node: u32) -> String {
 }
 
 /// A moving test pattern in place of the screen share (tests only).
+#[cfg(test)]
 pub fn test_source_description(w: u32, h: u32) -> String {
     format!(
         "videotestsrc is-live=true pattern=ball ! video/x-raw,format=BGRx,width={w},height={h},framerate={FPS}/1 \

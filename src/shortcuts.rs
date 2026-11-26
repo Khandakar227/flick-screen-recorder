@@ -44,6 +44,17 @@ pub const SCREENSHOT: ShortcutSpec = ShortcutSpec {
     gnome_key: "show-screenshot-ui",
 };
 
+pub const RECORD: ShortcutSpec = ShortcutSpec {
+    id: "flick-record",
+    name: "Flick: Record Screen",
+    arg: "--record",
+    binding: "<Ctrl><Shift><Alt>R",
+    gnome_key: "show-screen-recording-ui",
+};
+
+/// Every key Flick takes over: Print and Shift+Ctrl+Alt+R.
+pub const ALL: [ShortcutSpec; 2] = [SCREENSHOT, RECORD];
+
 /// The few GSettings operations Flick needs; faked in tests.
 pub trait KeySettings {
     fn get_strv(&self, schema: &str, path: Option<&str>, key: &str) -> Vec<String>;
@@ -409,5 +420,81 @@ mod tests {
         assert!(!is_installed(&s, &[SCREENSHOT]));
         install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
         assert!(is_installed(&s, &[SCREENSHOT]));
+    }
+
+    const OURS_RECORD: &str =
+        "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flick-record/";
+
+    fn fake_with_record_default() -> FakeKeySettings {
+        let s = fake();
+        s.set_strv(
+            SHELL_KEYS,
+            None,
+            "show-screen-recording-ui",
+            &["<Ctrl><Shift><Alt>R".to_string()],
+        );
+        s
+    }
+
+    #[test]
+    fn install_both_takes_over_print_and_record() {
+        let s = fake_with_record_default();
+        let saved = install(&s, Path::new(EXE), &ALL, None).unwrap();
+        assert_eq!(
+            s.get_strv(SHELL_KEYS, None, "show-screenshot-ui"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            s.get_strv(SHELL_KEYS, None, "show-screen-recording-ui"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            s.get_strv(MEDIA_KEYS, None, "custom-keybindings"),
+            vec![
+                THEIRS.to_string(),
+                OURS.to_string(),
+                OURS_RECORD.to_string()
+            ]
+        );
+        assert_eq!(
+            saved.originals["show-screen-recording-ui"],
+            vec!["<Ctrl><Shift><Alt>R".to_string()]
+        );
+        assert_eq!(
+            s.string(CUSTOM_SCHEMA, Some(OURS_RECORD), "binding"),
+            "<Ctrl><Shift><Alt>R"
+        );
+        assert!(s
+            .string(CUSTOM_SCHEMA, Some(OURS_RECORD), "command")
+            .contains("exec \"/home/u/.local/bin/flick\" --record;"));
+    }
+
+    #[test]
+    fn command_fallback_resets_both_keys() {
+        let cmd = command_for(Path::new(EXE), &SCREENSHOT, &ALL).unwrap();
+        let fallback = cmd.split_once("; ").unwrap().1;
+        assert_eq!(
+            fallback,
+            "gsettings reset org.gnome.shell.keybindings show-screenshot-ui; \
+gsettings reset org.gnome.shell.keybindings show-screen-recording-ui; \
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flick-screenshot/ binding \"\"; \
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flick-record/ binding \"\"'"
+        );
+    }
+
+    #[test]
+    fn extending_an_old_install_keeps_prints_original() {
+        let s = fake_with_record_default();
+        let first = install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
+        let both = install(&s, Path::new(EXE), &ALL, Some(&first)).unwrap();
+        assert_eq!(
+            both.originals["show-screenshot-ui"],
+            vec!["Print".to_string()]
+        );
+        assert_eq!(
+            both.originals["show-screen-recording-ui"],
+            vec!["<Ctrl><Shift><Alt>R".to_string()]
+        );
+        assert!(is_installed(&s, &[RECORD]));
     }
 }

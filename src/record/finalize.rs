@@ -52,7 +52,6 @@ fn run_remux(mkv: &Path, mp4: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use gstreamer as gst;
-    use gstreamer::prelude::*;
     use std::path::Path;
 
     fn run(description: &str) {

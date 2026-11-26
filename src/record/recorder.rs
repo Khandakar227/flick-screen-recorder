@@ -6,7 +6,9 @@
 //! the DMA-BUFs directly (spike S2b), so pixels never pass through the CPU.
 
 use super::encoder::Encoder;
-use super::pipeline::{encode_description, source_description, test_source_description};
+#[cfg(test)]
+use super::pipeline::test_source_description;
+use super::pipeline::{encode_description, source_description};
 use super::region::{rescale_crop, Crop};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -21,8 +23,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub enum Source {
-    ScreenShare { fd: OwnedFd, node: u32 },
-    Test { width: u32, height: u32 },
+    ScreenShare {
+        fd: OwnedFd,
+        node: u32,
+    },
+    /// A moving test pattern (tests only).
+    #[cfg(test)]
+    Test {
+        width: u32,
+        height: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +123,7 @@ impl Recorder {
             Source::ScreenShare { fd, node } => {
                 (source_description(fd.as_raw_fd(), node), Some(fd))
             }
+            #[cfg(test)]
             Source::Test { width, height } => (test_source_description(width, height), None),
         };
         let source = launch(&source_desc)?;
@@ -315,7 +326,6 @@ mod tests {
     use crate::record::encoder::pick_installed;
     use crate::record::region::Crop;
     use gstreamer as gst;
-    use gstreamer::prelude::*;
     use gtk::glib;
     use std::cell::RefCell;
     use std::path::Path;

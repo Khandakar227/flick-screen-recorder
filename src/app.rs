@@ -1,12 +1,16 @@
 use crate::capture;
 use crate::config::{self, Config, UiState};
-use crate::controller::{Controller, Effect, Event, Mode};
+use crate::controller::{Controller, Effect, Event, Mode, State};
 use crate::geometry::{image_scale, Layout};
 use crate::notify;
-use crate::output::screenshots_dir;
-use crate::portal;
+use crate::output::{reserve_pair, screencast_stem, screencasts_dir, screenshots_dir};
+use crate::portal::{self, ScreenShare};
+use crate::record::encoder::{pick_installed, Encoder};
+use crate::record::finalize::remux;
+use crate::record::recorder::{Recorder, RecorderEvent, Source as RecordSource};
+use crate::record::region::crop_for;
 use crate::selection;
-use crate::shortcuts::{self, GioKeySettings, SCREENSHOT};
+use crate::shortcuts::{self, GioKeySettings, ALL, RECORD};
 use crate::timing;
 use crate::ui::{layout_from_display, CaptureTarget, Frozen, Overlay, UiCommand};
 use adw::prelude::*;
@@ -14,8 +18,13 @@ use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 pub const APP_ID: &str = "io.github.flick.Flick";
+
+/// How long after the overlay closes the recording's screen share starts, so
+/// the overlay is gone from the screen before the first frame.
+pub const RECORD_START_DELAY: Duration = Duration::from_millis(50);
 
 /// Everything the running instance knows between events.
 #[derive(Default)]
@@ -33,6 +42,14 @@ struct AppState {
     record_pointer: bool,
     /// The welcome window is open.
     first_run_open: bool,
+    /// A recording is being started, running or finished (for error wording).
+    recording_active: bool,
+    recorder: Option<Recorder>,
+    share: Option<ScreenShare>,
+    recording_mkv: Option<PathBuf>,
+    recording_mp4: Option<PathBuf>,
+    /// The H.264 encoder, probed once.
+    encoder: Option<Option<Encoder>>,
 }
 
 type Shared = Rc<RefCell<AppState>>;
@@ -46,10 +63,11 @@ pub fn run() -> glib::ExitCode {
         .build();
 
     add_flag(&app, "screenshot", "Open the screenshot overlay");
+    add_flag(&app, "record", "Record the screen, or stop the recording");
     add_flag(
         &app,
         "restore-shortcuts",
-        "Give the Print key back to GNOME",
+        "Give Print and Shift+Ctrl+Alt+R back to GNOME",
     );
     add_flag(&app, "background", "Start Flick in the background");
     add_flag(&app, "quit", "Quit the running Flick");
@@ -81,6 +99,7 @@ fn on_startup(app: &adw::Application, st: &Shared) {
         eprintln!("flick: GStreamer failed to start: {e}");
     }
     st.borrow_mut().config = config::load(&config::config_path());
+    extend_old_install(app, st);
 
     let provider = gtk::CssProvider::new();
     provider.load_from_string(include_str!("ui/style.css"));
@@ -108,10 +127,10 @@ fn handle_command_line(
     } else if opts.contains("restore-shortcuts") {
         restore_shortcuts(cmd, st);
     } else if !st.borrow().config.first_run_done {
-        // `--screenshot` or plain `flick` before the welcome window was answered.
+        // `--screenshot`, `--record` or plain `flick` before the welcome window was answered.
         show_first_run(app, st);
     } else {
-        // `--screenshot`, or no option at all.
+        // `--screenshot`, `--record`, or no option at all.
         if let Some(t0) = cmd.getenv("FLICK_T0").and_then(|v| v.as_str().parse().ok()) {
             timing::set_t0(t0);
         }
@@ -120,7 +139,12 @@ fn handle_command_line(
             .getenv("XDG_ACTIVATION_TOKEN")
             .or_else(|| cmd.getenv("DESKTOP_STARTUP_ID"));
         st.borrow_mut().activation_token = token.map(|t| t.to_string());
-        dispatch(app, st, Event::ScreenshotRequested);
+        let event = if opts.contains("record") {
+            Event::RecordRequested
+        } else {
+            Event::ScreenshotRequested
+        };
+        dispatch(app, st, event);
     }
     0
 }
@@ -137,24 +161,19 @@ fn show_first_run(app: &adw::Application, st: &Shared) {
             let Some(st) = weak.upgrade() else { return };
             let mut s = st.borrow_mut();
             s.first_run_open = false;
-            if !use_print && shortcuts::is_installed(&GioKeySettings, &[SCREENSHOT]) {
+            if !use_print && shortcuts::is_installed(&GioKeySettings, &ALL) {
                 // "Not Now" while an earlier "Use Print" is still in effect
                 // (e.g. the config was deleted): give Print back to GNOME.
                 let saved = s.config.shortcuts.take().unwrap_or_default();
-                shortcuts::restore(&GioKeySettings, &saved, &[SCREENSHOT]);
+                shortcuts::restore(&GioKeySettings, &saved, &ALL);
             }
             if use_print {
                 let exe = std::env::current_exe().unwrap_or_default();
-                match shortcuts::install(
-                    &GioKeySettings,
-                    &exe,
-                    &[SCREENSHOT],
-                    s.config.shortcuts.as_ref(),
-                ) {
+                match shortcuts::install(&GioKeySettings, &exe, &ALL, s.config.shortcuts.as_ref()) {
                     Ok(saved) => s.config.shortcuts = Some(saved),
                     Err(e) => notify::notify_problem(
                         &app_for_done,
-                        "Couldn't set up Print",
+                        "Couldn't set up the shortcuts",
                         &e.to_string(),
                     ),
                 }
@@ -167,19 +186,46 @@ fn show_first_run(app: &adw::Application, st: &Shared) {
     );
 }
 
+/// Installs from before recording existed took over Print only. Add
+/// Shift+Ctrl+Alt+R once, and say so.
+fn extend_old_install(app: &adw::Application, st: &Shared) {
+    let mut s = st.borrow_mut();
+    let Some(saved) = s.config.shortcuts.clone() else {
+        return;
+    };
+    if shortcuts::is_installed(&GioKeySettings, &[RECORD]) {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    match shortcuts::install(&GioKeySettings, &exe, &ALL, Some(&saved)) {
+        Ok(saved) => {
+            s.config.shortcuts = Some(saved);
+            if let Err(e) = config::save(&config::config_path(), &s.config) {
+                eprintln!("flick: can't save settings: {e}");
+            }
+            notify::notify_problem(
+                app,
+                "Flick",
+                "Shift+Ctrl+Alt+R now records your screen with Flick.",
+            );
+        }
+        Err(e) => eprintln!("flick: can't add the record shortcut: {e}"),
+    }
+}
+
 fn restore_shortcuts(cmd: &gio::ApplicationCommandLine, st: &Shared) {
     let mut s = st.borrow_mut();
     let saved = s.config.shortcuts.take();
     // Check GNOME's live settings too: the config may have been deleted.
-    if saved.is_none() && !shortcuts::is_installed(&GioKeySettings, &[SCREENSHOT]) {
+    if saved.is_none() && !shortcuts::is_installed(&GioKeySettings, &ALL) {
         cmd.print_literal("Nothing to restore.\n");
         return;
     }
-    shortcuts::restore(&GioKeySettings, &saved.unwrap_or_default(), &[SCREENSHOT]);
+    shortcuts::restore(&GioKeySettings, &saved.unwrap_or_default(), &ALL);
     if let Err(e) = config::save(&config::config_path(), &s.config) {
         cmd.printerr_literal(&format!("flick: can't save settings: {e}\n"));
     }
-    cmd.print_literal("Restored GNOME's Print key.\n");
+    cmd.print_literal("Restored GNOME's Print and Shift+Ctrl+Alt+R keys.\n");
 }
 
 /// Feeds one event to the controller and carries out the resulting effects.
@@ -197,21 +243,192 @@ fn run_effect(app: &adw::Application, st: &Shared, effect: Effect) {
         Effect::StartSave => start_save(app, st),
         Effect::HideOverlay => hide_overlay(st),
         Effect::NotifySaved(path) => notify::notify_saved(app, path.as_deref()),
-        Effect::NotifyError(message) => notify::notify_error(app, &message),
-        Effect::ReleaseMemory => crate::mem::release_soon(),
-        // Recording is wired up in a later task; until then a record capture fails cleanly.
-        Effect::StartRecording => {
-            let (app, st) = (app.clone(), st.clone());
-            glib::idle_add_local_once(move || {
-                dispatch(
-                    &app,
-                    &st,
-                    Event::RecordingFailed("Recording isn't available yet.".into()),
-                )
-            });
+        Effect::NotifyError(message) => {
+            if st.borrow().recording_active {
+                notify::notify_record_error(app, &message);
+            } else {
+                notify::notify_error(app, &message);
+            }
         }
-        Effect::StopRecording | Effect::NotifyRecorded(_) => {}
+        Effect::ReleaseMemory => {
+            st.borrow_mut().recording_active = false;
+            crate::mem::release_soon();
+        }
+        Effect::StartRecording => start_recording(app, st),
+        Effect::StopRecording => {
+            if let Some(recorder) = st.borrow().recorder.as_ref() {
+                recorder.stop();
+            }
+        }
+        Effect::NotifyRecorded(path) => notify::notify_recorded(app, &path),
     }
+}
+
+/// The H.264 encoder, probed once per run.
+fn encoder(st: &Shared) -> Option<Encoder> {
+    *st.borrow_mut().encoder.get_or_insert_with(pick_installed)
+}
+
+fn start_recording(app: &adw::Application, st: &Shared) {
+    let (frozen, layout, target, pointer) = {
+        let mut s = st.borrow_mut();
+        s.recording_active = true;
+        (
+            s.frozen.take(),
+            s.layout.take(),
+            s.target.take(),
+            s.record_pointer,
+        )
+    };
+    let (app, st) = (app.clone(), st.clone());
+    // Let the overlay leave the screen first, so it's never in the recording.
+    glib::timeout_add_local_once(RECORD_START_DELAY, move || {
+        glib::MainContext::default().spawn_local(async move {
+            let stream = frozen.map(|f| (f.image.width, f.image.height));
+            if let Err(message) = begin_recording(&app, &st, stream, layout, target, pointer).await
+            {
+                dispatch(&app, &st, Event::RecordingFailed(message));
+            }
+        });
+    });
+}
+
+async fn begin_recording(
+    app: &adw::Application,
+    st: &Shared,
+    stream: Option<(u32, u32)>,
+    layout: Option<Layout>,
+    target: Option<CaptureTarget>,
+    pointer: bool,
+) -> Result<(), String> {
+    let (Some(stream), Some(layout), Some(target)) = (stream, layout, target) else {
+        return Err("Nothing to record.".into());
+    };
+    let encoder = encoder(st).ok_or("No H.264 encoder is installed.")?;
+    let crop = crop_for(&target, &layout, stream.0, stream.1);
+    let videos = glib::user_special_dir(glib::UserDirectory::Videos);
+    let dir = screencasts_dir(videos.as_deref(), &glib::home_dir());
+    let stem = glib::DateTime::now_local()
+        .map(|t| screencast_stem(&t))
+        .unwrap_or_else(|_| "Screencast".into());
+    let (mkv, mp4) = reserve_pair(&dir, &stem)
+        .map_err(|e| format!("Couldn't create the recording file: {e}"))?;
+
+    let token = config::load::<UiState>(&config::state_path()).screencast_token;
+    let mut share = match ScreenShare::start(token, portal::cursor_mode(pointer)).await {
+        Ok(share) => share,
+        Err(e) => {
+            remember_screen_token(e.token);
+            let _ = std::fs::remove_file(&mkv);
+            return Err(e.message);
+        }
+    };
+    remember_screen_token(share.token.clone());
+    let Some(fd) = share.take_fd() else {
+        share.close().await;
+        let _ = std::fs::remove_file(&mkv);
+        return Err("Couldn't read the screen.".into());
+    };
+
+    let weak = Rc::downgrade(st);
+    let app_for_events = app.clone();
+    let on_event: Rc<dyn Fn(RecorderEvent)> = Rc::new(move |event| {
+        if let Some(st) = weak.upgrade() {
+            on_recorder_event(&app_for_events, &st, event);
+        }
+    });
+    let source = RecordSource::ScreenShare {
+        fd,
+        node: share.node,
+    };
+    let recorder = match Recorder::start(source, stream, crop, encoder, mkv.clone(), on_event) {
+        Ok(recorder) => recorder,
+        Err(e) => {
+            share.close().await;
+            let _ = std::fs::remove_file(&mkv);
+            return Err(e);
+        }
+    };
+    // GNOME's "Stop sharing" ends the recording like the hotkey does.
+    let weak = Rc::downgrade(st);
+    let app_for_close = app.clone();
+    share.on_closed(move || {
+        if let Some(st) = weak.upgrade() {
+            dispatch(&app_for_close, &st, Event::StopRequested);
+        }
+    });
+    let mut s = st.borrow_mut();
+    s.recorder = Some(recorder);
+    s.share = Some(share);
+    s.recording_mkv = Some(mkv);
+    s.recording_mp4 = Some(mp4);
+    Ok(())
+}
+
+fn on_recorder_event(app: &adw::Application, st: &Shared, event: RecorderEvent) {
+    match event {
+        RecorderEvent::Started => {
+            timing::mark("record-started");
+            dispatch(app, st, Event::RecordingStarted);
+        }
+        RecorderEvent::SourceEnded => dispatch(app, st, Event::StopRequested),
+        RecorderEvent::Finished(result) => finish_recording(app, st, result),
+    }
+}
+
+/// The `.mkv` is closed: end the screen share, turn the file into an `.mp4`,
+/// and tell the controller.
+fn finish_recording(app: &adw::Application, st: &Shared, result: Result<PathBuf, String>) {
+    let (recorder, share, mkv, mp4, state) = {
+        let mut s = st.borrow_mut();
+        (
+            s.recorder.take(),
+            s.share.take(),
+            s.recording_mkv.take(),
+            s.recording_mp4.take(),
+            s.controller.state(),
+        )
+    };
+    // This runs inside the recorder's own bus watch: drop it afterwards.
+    glib::idle_add_local_once(move || drop(recorder));
+    if let Some(share) = share {
+        glib::MainContext::default().spawn_local(share.close());
+    }
+    let (Some(mkv), Some(mp4)) = (mkv, mp4) else {
+        return;
+    };
+    if state == State::Starting {
+        // Ended before the first frame: nothing worth keeping.
+        let _ = std::fs::remove_file(&mkv);
+        let message = result
+            .err()
+            .unwrap_or_else(|| "The recording stopped before it started.".into());
+        dispatch(app, st, Event::RecordingFailed(message));
+        return;
+    }
+    if let Err(e) = &result {
+        // Writing failed mid-recording: stop, then still save what was written.
+        dispatch(app, st, Event::RecordingFailed(e.clone()));
+    }
+    let (app, st) = (app.clone(), st.clone());
+    glib::MainContext::default().spawn_local(async move {
+        let out = mp4.clone();
+        let remuxed = gio::spawn_blocking(move || remux(&mkv, &out))
+            .await
+            .unwrap_or_else(|_| Err("Couldn't finish the recording.".into()));
+        timing::mark("finalized");
+        let finished = match (result, remuxed) {
+            (Ok(_), Ok(())) => Ok(mp4),
+            (Ok(_), Err(e)) => Err(format!(
+                "{e} The recording was kept as an .mkv file in Screencasts."
+            )),
+            (Err(e), Ok(())) => Err(format!(
+                "{e} What was recorded so far was saved in Screencasts."
+            )),
+            (Err(e), Err(_)) => Err(e),
+        };
+        dispatch(&app, &st, Event::RecordingFinished(finished));
+    });
 }
 
 fn start_grab(app: &adw::Application, st: &Shared) {
@@ -407,4 +624,15 @@ fn save_dir(config: &Config) -> Option<PathBuf> {
         let pictures = glib::user_special_dir(glib::UserDirectory::Pictures);
         screenshots_dir(pictures.as_deref(), &glib::home_dir())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn record_start_waits_for_overlay_to_close() {
+        assert!(RECORD_START_DELAY >= Duration::from_millis(50));
+    }
 }

@@ -18,6 +18,19 @@ pub fn notify_saved(app: &adw::Application, path: Option<&Path>) {
     app.send_notification(Some(ID), &n);
 }
 
+pub fn notify_recorded(app: &adw::Application, path: &Path) {
+    let n = gio::Notification::new("Screencast recorded");
+    n.set_body(Some("Click here to view the video."));
+    let target = path.to_string_lossy().to_variant();
+    n.set_default_action_and_target_value("app.open-file", Some(&target));
+    n.add_button_with_target_value("Show in Files", "app.show-in-files", Some(&target));
+    app.send_notification(Some(ID), &n);
+}
+
+pub fn notify_record_error(app: &adw::Application, body: &str) {
+    notify_problem(app, "Screencast failed", body);
+}
+
 pub fn notify_error(app: &adw::Application, body: &str) {
     notify_problem(app, "Screenshot failed", body);
 }
