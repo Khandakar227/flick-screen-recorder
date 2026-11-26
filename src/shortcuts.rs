@@ -49,6 +49,8 @@ pub trait KeySettings {
     fn get_strv(&self, schema: &str, path: Option<&str>, key: &str) -> Vec<String>;
     fn set_strv(&self, schema: &str, path: Option<&str>, key: &str, v: &[String]);
     fn set_string(&self, schema: &str, path: Option<&str>, key: &str, v: &str);
+    /// Puts a key back to its default value.
+    fn reset(&self, schema: &str, path: Option<&str>, key: &str);
 }
 
 /// The real GSettings, synced to disk after every write.
@@ -84,6 +86,11 @@ impl KeySettings for GioKeySettings {
         if let Err(e) = Self::open(schema, path).set_string(key, v) {
             eprintln!("flick: can't set {schema} {key}: {e}");
         }
+        gio::Settings::sync();
+    }
+
+    fn reset(&self, schema: &str, path: Option<&str>, key: &str) {
+        Self::open(schema, path).reset(key);
         gio::Settings::sync();
     }
 }
@@ -132,8 +139,17 @@ pub fn command_for(
     ))
 }
 
+/// Whether any of Flick's custom shortcuts is in GNOME's list right now.
+pub fn is_installed(s: &dyn KeySettings, specs: &[ShortcutSpec]) -> bool {
+    let list = s.get_strv(MEDIA_KEYS, None, CUSTOM_LIST);
+    specs.iter().any(|sp| list.contains(&sp.path()))
+}
+
 /// Clears GNOME's bindings for `specs` and adds Flick's custom shortcuts.
-/// Originals already in `previous` are kept, so installing twice never loses them.
+/// Originals already in `previous` are kept, so installing twice never loses
+/// them. If Flick's shortcut is already installed (its config was lost) or
+/// GNOME's key is already empty, no original is recorded: `restore` then
+/// resets GNOME's key to its default instead of writing back an empty one.
 pub fn install(
     s: &dyn KeySettings,
     exe: &Path,
@@ -148,13 +164,15 @@ pub fn install(
     let mut saved = previous.cloned().unwrap_or_default();
     let mut list = s.get_strv(MEDIA_KEYS, None, CUSTOM_LIST);
     for (sp, command) in specs.iter().zip(commands) {
-        saved
-            .originals
-            .entry(sp.gnome_key.to_string())
-            .or_insert_with(|| s.get_strv(SHELL_KEYS, None, sp.gnome_key));
+        let path = sp.path();
+        if !saved.originals.contains_key(sp.gnome_key) && !list.contains(&path) {
+            let current = s.get_strv(SHELL_KEYS, None, sp.gnome_key);
+            if !current.is_empty() {
+                saved.originals.insert(sp.gnome_key.to_string(), current);
+            }
+        }
         // Release GNOME's grab before Flick's shortcut asks for the same key.
         s.set_strv(SHELL_KEYS, None, sp.gnome_key, &[]);
-        let path = sp.path();
         s.set_string(CUSTOM_SCHEMA, Some(&path), "name", sp.name);
         s.set_string(CUSTOM_SCHEMA, Some(&path), "command", &command);
         s.set_string(CUSTOM_SCHEMA, Some(&path), "binding", sp.binding);
@@ -176,18 +194,19 @@ pub fn restore(s: &dyn KeySettings, saved: &SavedShortcuts, specs: &[ShortcutSpe
     }
     s.set_strv(MEDIA_KEYS, None, CUSTOM_LIST, &list);
     for sp in specs {
-        let original = saved
-            .originals
-            .get(sp.gnome_key)
-            .cloned()
-            .unwrap_or_else(|| vec![sp.binding.to_string()]);
-        s.set_strv(SHELL_KEYS, None, sp.gnome_key, &original);
+        match saved.originals.get(sp.gnome_key) {
+            Some(original) if !original.is_empty() => {
+                s.set_strv(SHELL_KEYS, None, sp.gnome_key, original)
+            }
+            _ => s.reset(SHELL_KEYS, None, sp.gnome_key),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SavedShortcuts;
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::path::Path;
@@ -198,6 +217,7 @@ mod tests {
     struct FakeKeySettings {
         strv: RefCell<HashMap<Key, Vec<String>>>,
         strings: RefCell<HashMap<Key, String>>,
+        resets: RefCell<Vec<Key>>,
     }
 
     fn key(schema: &str, path: Option<&str>, k: &str) -> Key {
@@ -231,6 +251,10 @@ mod tests {
             self.strings
                 .borrow_mut()
                 .insert(key(schema, path, k), v.to_string());
+        }
+        fn reset(&self, schema: &str, path: Option<&str>, k: &str) {
+            self.strv.borrow_mut().remove(&key(schema, path, k));
+            self.resets.borrow_mut().push(key(schema, path, k));
         }
     }
 
@@ -353,5 +377,37 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn reinstall_after_lost_config_records_no_empty_original() {
+        let s = fake();
+        install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
+        // The config was deleted: no saved originals, GNOME's key is now [].
+        let again = install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
+        assert_eq!(again.originals.get("show-screenshot-ui"), None);
+    }
+
+    #[test]
+    fn restore_without_original_resets_gnome_default() {
+        let s = fake();
+        install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
+        restore(&s, &SavedShortcuts::default(), &[SCREENSHOT]);
+        assert_eq!(
+            *s.resets.borrow(),
+            vec![key(SHELL_KEYS, None, "show-screenshot-ui")]
+        );
+        assert_eq!(
+            s.get_strv(MEDIA_KEYS, None, "custom-keybindings"),
+            vec![THEIRS.to_string()]
+        );
+    }
+
+    #[test]
+    fn is_installed_reads_live_settings() {
+        let s = fake();
+        assert!(!is_installed(&s, &[SCREENSHOT]));
+        install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
+        assert!(is_installed(&s, &[SCREENSHOT]));
     }
 }

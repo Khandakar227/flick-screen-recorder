@@ -135,6 +135,12 @@ fn show_first_run(app: &adw::Application, st: &Shared) {
             let Some(st) = weak.upgrade() else { return };
             let mut s = st.borrow_mut();
             s.first_run_open = false;
+            if !use_print && shortcuts::is_installed(&GioKeySettings, &[SCREENSHOT]) {
+                // "Not Now" while an earlier "Use Print" is still in effect
+                // (e.g. the config was deleted): give Print back to GNOME.
+                let saved = s.config.shortcuts.take().unwrap_or_default();
+                shortcuts::restore(&GioKeySettings, &saved, &[SCREENSHOT]);
+            }
             if use_print {
                 let exe = std::env::current_exe().unwrap_or_default();
                 match shortcuts::install(
@@ -161,16 +167,17 @@ fn show_first_run(app: &adw::Application, st: &Shared) {
 
 fn restore_shortcuts(cmd: &gio::ApplicationCommandLine, st: &Shared) {
     let mut s = st.borrow_mut();
-    match s.config.shortcuts.take() {
-        Some(saved) => {
-            shortcuts::restore(&GioKeySettings, &saved, &[SCREENSHOT]);
-            if let Err(e) = config::save(&config::config_path(), &s.config) {
-                cmd.printerr_literal(&format!("flick: can't save settings: {e}\n"));
-            }
-            cmd.print_literal("Restored GNOME's Print key.\n");
-        }
-        None => cmd.print_literal("Nothing to restore.\n"),
+    let saved = s.config.shortcuts.take();
+    // Check GNOME's live settings too: the config may have been deleted.
+    if saved.is_none() && !shortcuts::is_installed(&GioKeySettings, &[SCREENSHOT]) {
+        cmd.print_literal("Nothing to restore.\n");
+        return;
     }
+    shortcuts::restore(&GioKeySettings, &saved.unwrap_or_default(), &[SCREENSHOT]);
+    if let Err(e) = config::save(&config::config_path(), &s.config) {
+        cmd.printerr_literal(&format!("flick: can't save settings: {e}\n"));
+    }
+    cmd.print_literal("Restored GNOME's Print key.\n");
 }
 
 /// Feeds one event to the controller and carries out the resulting effects.

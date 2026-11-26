@@ -42,6 +42,26 @@ pub enum UiCommand {
 /// The monitor that carries the panel. Proper primary-monitor detection comes in Phase 5.
 const PANEL_MONITOR: usize = 0;
 
+/// Overlay shortcuts run before any focused panel button sees the key, so
+/// Enter and Space always capture, as in GNOME.
+const KEY_PHASE: gtk::PropagationPhase = gtk::PropagationPhase::Capture;
+
+/// A close request from outside Flick (Alt+F4, the overview) cancels the
+/// capture; either way the window is allowed to close.
+fn on_close_request(closing: bool, cancel: impl FnOnce()) -> glib::Propagation {
+    if !closing {
+        cancel();
+    }
+    glib::Propagation::Proceed
+}
+
+/// Cancel once focus has left all of Flick's overlay windows (another app,
+/// the overview), but not before the overlay was first focused or while Flick
+/// is closing it itself. GNOME's own UI is modal, so it never lingers.
+fn should_cancel_on_focus_loss(any_active: bool, closing: bool, was_active: bool) -> bool {
+    was_active && !any_active && !closing
+}
+
 pub(crate) struct OverlayState {
     pub layout: Layout,
     pub source: Source,
@@ -53,6 +73,8 @@ pub(crate) struct OverlayState {
     pub frozen: Rc<Frozen>,
     /// Set by `Overlay::close` so window close requests are let through.
     pub closing: bool,
+    /// One of the overlay windows has had keyboard focus.
+    pub has_been_active: bool,
     pub canvases: Vec<SelectionCanvas>,
     /// Called when the source changes, so the panel's toggles can follow.
     pub on_source_changed: Option<Rc<dyn Fn(Source)>>,
@@ -140,6 +162,7 @@ impl Overlay {
             model: SelectionModel::new(bounds, initial_rect),
             frozen,
             closing: false,
+            has_been_active: false,
             canvases: Vec::new(),
             on_source_changed: None,
         }));
@@ -365,6 +388,7 @@ fn attach_input(
     canvas.add_controller(motion);
 
     let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(KEY_PHASE);
     let st = Rc::downgrade(state);
     let cmd = on_command.clone();
     keys.connect_key_pressed(move |_, key, _, mods| {
@@ -399,16 +423,77 @@ fn attach_input(
     });
     window.add_controller(keys);
 
-    // A close request from outside Flick (e.g. Alt+F4) cancels instead.
     let st = Rc::downgrade(state);
     let cmd = on_command.clone();
     window.connect_close_request(move |_| {
         let closing = st.upgrade().map(|s| s.borrow().closing).unwrap_or(true);
-        if closing {
-            glib::Propagation::Proceed
-        } else {
-            cmd(UiCommand::Cancel);
-            glib::Propagation::Stop
-        }
+        on_close_request(closing, || cmd(UiCommand::Cancel))
     });
+
+    // Losing focus to another app or the overview cancels, as GNOME's modal UI would.
+    let st = Rc::downgrade(state);
+    let cmd = on_command.clone();
+    window.connect_is_active_notify(move |_| {
+        let (st, cmd) = (st.clone(), cmd.clone());
+        // Check after GTK has finished moving focus between Flick's own windows.
+        glib::idle_add_local_once(move || {
+            let Some(st) = st.upgrade() else { return };
+            let cancel = {
+                let mut s = st.borrow_mut();
+                let any_active = s.canvases.iter().any(|c| {
+                    c.root()
+                        .and_downcast::<gtk::Window>()
+                        .is_some_and(|w| w.is_active())
+                });
+                s.has_been_active |= any_active;
+                should_cancel_on_focus_loss(any_active, s.closing, s.has_been_active)
+            };
+            if cancel {
+                cmd(UiCommand::Cancel);
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn outside_close_cancels_and_lets_window_close() {
+        let cancelled = Cell::new(false);
+        assert_eq!(
+            on_close_request(false, || cancelled.set(true)),
+            glib::Propagation::Proceed
+        );
+        assert!(cancelled.get());
+    }
+
+    #[test]
+    fn our_own_close_proceeds_without_cancel() {
+        let cancelled = Cell::new(false);
+        assert_eq!(
+            on_close_request(true, || cancelled.set(true)),
+            glib::Propagation::Proceed
+        );
+        assert!(!cancelled.get());
+    }
+
+    #[test]
+    fn overlay_keys_run_before_focused_buttons() {
+        assert_eq!(KEY_PHASE, gtk::PropagationPhase::Capture);
+    }
+
+    #[test]
+    fn focus_moving_to_another_app_cancels() {
+        assert!(should_cancel_on_focus_loss(false, false, true));
+    }
+
+    #[test]
+    fn focus_loss_before_first_focus_or_while_closing_does_not_cancel() {
+        assert!(!should_cancel_on_focus_loss(false, false, false));
+        assert!(!should_cancel_on_focus_loss(false, true, true));
+        assert!(!should_cancel_on_focus_loss(true, false, true));
+    }
 }
