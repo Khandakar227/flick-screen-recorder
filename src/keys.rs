@@ -1,0 +1,95 @@
+//! Overlay keyboard shortcuts, matching GNOME's screenshot UI where it has one.
+
+use crate::geometry::Direction;
+use gtk::gdk::{Key, ModifierType};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Selection,
+    Screen,
+    Window,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Command {
+    Capture,
+    Cancel,
+    SetSource(Source),
+    Nudge { dx: f64, dy: f64 },
+    PickMonitor(Direction),
+}
+
+pub fn map_key(key: Key, mods: ModifierType, source: Source) -> Option<Command> {
+    let ctrl = mods.contains(ModifierType::CONTROL_MASK);
+    let step = if mods.contains(ModifierType::SHIFT_MASK) { 10.0 } else { 1.0 };
+    let arrow = |dir: Direction, dx: f64, dy: f64| match source {
+        Source::Selection => Some(Command::Nudge { dx: dx * step, dy: dy * step }),
+        Source::Screen => Some(Command::PickMonitor(dir)),
+        Source::Window => None,
+    };
+    match key {
+        Key::Return | Key::KP_Enter | Key::ISO_Enter | Key::space => Some(Command::Capture),
+        Key::c | Key::C if ctrl => Some(Command::Capture),
+        Key::Escape => Some(Command::Cancel),
+        Key::s | Key::S => Some(Command::SetSource(Source::Selection)),
+        Key::c | Key::C => Some(Command::SetSource(Source::Screen)),
+        Key::Left => arrow(Direction::Left, -1.0, 0.0),
+        Key::Right => arrow(Direction::Right, 1.0, 0.0),
+        Key::Up => arrow(Direction::Up, 0.0, -1.0),
+        Key::Down => arrow(Direction::Down, 0.0, 1.0),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::Direction;
+    use gtk::gdk::{Key, ModifierType};
+
+    const NONE: ModifierType = ModifierType::empty();
+
+    #[test]
+    fn capture_keys() {
+        for k in [Key::Return, Key::KP_Enter, Key::ISO_Enter, Key::space] {
+            assert_eq!(map_key(k, NONE, Source::Selection), Some(Command::Capture), "{k:?}");
+        }
+        assert_eq!(map_key(Key::c, ModifierType::CONTROL_MASK, Source::Selection), Some(Command::Capture));
+    }
+
+    #[test]
+    fn ctrl_c_captures_plain_c_picks_screen() {
+        assert_eq!(map_key(Key::C, ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK, Source::Screen), Some(Command::Capture));
+        assert_eq!(map_key(Key::c, NONE, Source::Selection), Some(Command::SetSource(Source::Screen)));
+        assert_eq!(map_key(Key::C, ModifierType::SHIFT_MASK, Source::Selection), Some(Command::SetSource(Source::Screen)));
+    }
+
+    #[test]
+    fn escape_cancels() {
+        assert_eq!(map_key(Key::Escape, NONE, Source::Screen), Some(Command::Cancel));
+    }
+
+    #[test]
+    fn s_picks_selection() {
+        assert_eq!(map_key(Key::s, NONE, Source::Screen), Some(Command::SetSource(Source::Selection)));
+        assert_eq!(map_key(Key::S, ModifierType::SHIFT_MASK, Source::Screen), Some(Command::SetSource(Source::Selection)));
+    }
+
+    #[test]
+    fn arrows_nudge_in_selection() {
+        assert_eq!(map_key(Key::Left, NONE, Source::Selection), Some(Command::Nudge { dx: -1., dy: 0. }));
+        assert_eq!(map_key(Key::Down, ModifierType::SHIFT_MASK, Source::Selection), Some(Command::Nudge { dx: 0., dy: 10. }));
+    }
+
+    #[test]
+    fn arrows_pick_monitor_in_screen() {
+        assert_eq!(map_key(Key::Right, NONE, Source::Screen), Some(Command::PickMonitor(Direction::Right)));
+    }
+
+    #[test]
+    fn w_v_p_do_nothing_in_phase1() {
+        for k in [Key::w, Key::v, Key::p, Key::a] {
+            assert_eq!(map_key(k, NONE, Source::Selection), None, "{k:?}");
+        }
+    }
+}

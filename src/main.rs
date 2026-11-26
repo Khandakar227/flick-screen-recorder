@@ -3,6 +3,7 @@ mod config;
 mod controller;
 mod geometry;
 mod image;
+mod keys;
 mod output;
 mod selection;
 mod shortcuts;
