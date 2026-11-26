@@ -702,7 +702,7 @@ mod tests {
     /// toggles fired their handlers while the state was still borrowed.
     /// (One test: GTK may only be initialised from one thread.)
     #[test]
-    fn panel_opens_showing_the_remembered_choices() {
+    fn panel_shows_the_choices_and_follows_every_control() {
         gtk::init().expect("GTK needs the session's display");
         let on_command: Rc<dyn Fn(UiCommand)> = Rc::new(|_| {});
 
@@ -736,6 +736,116 @@ mod tests {
             (s.mode, s.pointer, s.desktop_audio, s.mic),
             (Mode::Record, true, true, true)
         );
+        drop(s);
+
+        every_control_keeps_panel_and_state_in_step();
+    }
+
+    /// The button whose tooltip, or whose label inside, is `name`.
+    fn button(root: &gtk::Widget, name: &str) -> gtk::Button {
+        let mut stack = vec![root.clone()];
+        while let Some(w) = stack.pop() {
+            if let Some(b) = w.downcast_ref::<gtk::Button>() {
+                let label = b
+                    .child()
+                    .and_then(|c| c.last_child())
+                    .and_then(|l| l.downcast::<gtk::Label>().ok())
+                    .map(|l| l.label().to_string());
+                if b.tooltip_text().as_deref() == Some(name) || label.as_deref() == Some(name) {
+                    return b.clone();
+                }
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                stack.push(c);
+            }
+        }
+        panic!("no {name} button");
+    }
+
+    /// Clicks every panel control, and mixes in the key paths, in both modes:
+    /// nothing may abort (a borrow held across a GTK signal) and the panel must
+    /// always show what the overlay will record.
+    fn every_control_keeps_panel_and_state_in_step() {
+        let sent: Rc<RefCell<Vec<UiCommand>>> = Rc::default();
+        let log = sent.clone();
+        let on_command: Rc<dyn Fn(UiCommand)> = Rc::new(move |c| log.borrow_mut().push(c));
+        let audio = AudioChoice {
+            desktop: true,
+            mic: None,
+        };
+        let state = test_state(Mode::Screenshot, false, audio);
+        let panel = build_panel(&state, &on_command);
+        let root = panel.widget();
+        let in_step = |why: &str| {
+            let s = state.borrow();
+            assert_eq!(
+                panel.shown(),
+                (s.mode, s.pointer, s.desktop_audio, s.mic),
+                "after {why}"
+            );
+        };
+        let click = |name: &str| {
+            button(&root, name).emit_clicked();
+            in_step(name);
+        };
+
+        click("Record Screen");
+        assert_eq!(state.borrow().mode, Mode::Record);
+        click("Record Desktop Sound");
+        assert!(!state.borrow().desktop_audio);
+        click("Record Microphone");
+        assert!(state.borrow().mic);
+        click("Show Pointer");
+        assert!(state.borrow().pointer);
+        click("Screen");
+        assert_eq!(state.borrow().source, Source::Screen);
+        click("Selection");
+        assert_eq!(state.borrow().source, Source::Selection);
+
+        // The keys: M, A, P, picking a mic in the menu, C.
+        apply_mic(&state, false, None);
+        in_step("M");
+        apply_desktop_audio(&state, true);
+        in_step("A");
+        apply_pointer(&state, false);
+        in_step("P");
+        apply_mic(&state, true, Some(MicChoice::Device("usb-mic".into())));
+        in_step("mic menu");
+        assert_eq!(
+            state.borrow().mic_device,
+            MicChoice::Device("usb-mic".into())
+        );
+        apply_source(&state, Source::Screen);
+        in_step("C");
+
+        click("Start Recording");
+        assert_eq!(
+            sent.borrow().last(),
+            Some(&UiCommand::Capture {
+                target: CaptureTarget::Screen { monitor: 0 },
+                mode: Mode::Record,
+                pointer: false,
+                audio: AudioChoice {
+                    desktop: true,
+                    mic: Some(MicChoice::Device("usb-mic".into())),
+                },
+            })
+        );
+
+        // Back to screenshots: the sound and pointer keys do nothing there.
+        apply_mode(&state, Mode::Screenshot);
+        in_step("V");
+        apply_desktop_audio(&state, false);
+        apply_mic(&state, false, None);
+        apply_pointer(&state, true);
+        in_step("A/M/P in screenshot mode");
+        assert!(state.borrow().desktop_audio && state.borrow().mic);
+        click("Record Screen");
+        click("Take Screenshot");
+        click("Close");
+        assert_eq!(sent.borrow().last(), Some(&UiCommand::Cancel));
     }
 
     #[test]
