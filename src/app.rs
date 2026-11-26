@@ -22,9 +22,25 @@ use std::time::Duration;
 
 pub const APP_ID: &str = "io.github.flick.Flick";
 
-/// How long after the overlay closes the recording's screen share starts, so
-/// the overlay is gone from the screen before the first frame.
-pub const RECORD_START_DELAY: Duration = Duration::from_millis(50);
+/// How long after the overlay closes the recording's screen share starts.
+/// GNOME fades a closing window out over 150 ms; the first frame must come
+/// after that.
+pub const RECORD_START_DELAY: Duration = Duration::from_millis(200);
+
+/// If starting the screen share took this long, GNOME's picker was shown.
+const PICKER_SHOWN_AFTER: Duration = Duration::from_millis(300);
+/// How long the closing picker stays visible (GNOME's 150 ms fade, with margin).
+const PICKER_FADE: Duration = Duration::from_millis(250);
+
+/// Frames to drop at the start: only after GNOME's picker, which fades out
+/// while the recording begins.
+fn skip_after_share_start(start_took: Duration) -> Duration {
+    if start_took > PICKER_SHOWN_AFTER {
+        PICKER_FADE
+    } else {
+        Duration::ZERO
+    }
+}
 
 /// Everything the running instance knows between events.
 #[derive(Default)]
@@ -331,6 +347,7 @@ async fn begin_recording(
         .map_err(|e| format!("Couldn't create the recording file: {e}"))?;
 
     let token = config::load::<UiState>(&config::state_path()).screencast_token;
+    let share_started = std::time::Instant::now();
     let mut share = match ScreenShare::start(token, portal::cursor_mode(pointer)).await {
         Ok(share) => share,
         Err(e) => {
@@ -372,6 +389,10 @@ async fn begin_recording(
             return Err(e);
         }
     };
+    let skip = skip_after_share_start(share_started.elapsed());
+    if !skip.is_zero() {
+        recorder.skip_initial(skip);
+    }
     // GNOME's "Stop sharing" ends the recording like the hotkey does.
     let weak = Rc::downgrade(st);
     let app_for_close = app.clone();
@@ -654,7 +675,20 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn record_start_waits_for_overlay_to_close() {
-        assert!(RECORD_START_DELAY >= Duration::from_millis(50));
+    fn record_start_waits_for_overlay_close_animation() {
+        // GNOME fades a closing window out over 150 ms.
+        assert!(RECORD_START_DELAY >= Duration::from_millis(170));
+    }
+
+    #[test]
+    fn picker_fade_is_skipped_only_after_a_picker() {
+        assert_eq!(
+            skip_after_share_start(Duration::from_millis(35)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            skip_after_share_start(Duration::from_secs(3)),
+            Duration::from_millis(250)
+        );
     }
 }

@@ -86,6 +86,8 @@ struct Bridge {
     size: (u32, u32),
     crops_with_meta: bool,
     started: bool,
+    /// Frames arriving before this are dropped (a closing window is fading out).
+    skip_until: Option<Instant>,
     /// The last frame pushed, for keep-alive and the final frame at stop.
     last: Option<gst::Buffer>,
     last_push: Option<Instant>,
@@ -94,6 +96,11 @@ struct Bridge {
     idle_after: Option<u32>,
     #[cfg(test)]
     seen: u32,
+    /// Tests: when the bridge was made, and how long until its first push.
+    #[cfg(test)]
+    created: Instant,
+    #[cfg(test)]
+    first_push_after: Option<Duration>,
 }
 
 struct Inner {
@@ -215,12 +222,17 @@ impl Recorder {
             size: stream,
             crops_with_meta: encoder.crops_with_meta(),
             started: false,
+            skip_until: None,
             last: None,
             last_push: None,
             #[cfg(test)]
             idle_after,
             #[cfg(test)]
             seen: 0,
+            #[cfg(test)]
+            created: Instant::now(),
+            #[cfg(test)]
+            first_push_after: None,
         }));
         let to = appsrc.clone();
         let keepalive_bridge = bridge.clone();
@@ -231,6 +243,9 @@ impl Recorder {
                     let mut buffer = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
                     let first = {
                         let mut b = bridge.lock().map_err(|_| gst::FlowError::Error)?;
+                        if b.skip_until.is_some_and(|t| Instant::now() < t) {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
                         #[cfg(test)]
                         {
                             b.seen += 1;
@@ -260,6 +275,10 @@ impl Recorder {
                         }
                         b.last = Some(buffer.clone());
                         b.last_push = Some(Instant::now());
+                        #[cfg(test)]
+                        if b.first_push_after.is_none() {
+                            b.first_push_after = Some(b.created.elapsed());
+                        }
                         !std::mem::replace(&mut b.started, true)
                     };
                     to.push_buffer(buffer)?;
@@ -336,10 +355,24 @@ impl Recorder {
         Ok(Recorder { inner })
     }
 
+    /// Drops frames for `d` from now: GNOME's screen picker, if it was just
+    /// shown, is still fading out.
+    pub fn skip_initial(&self, d: Duration) {
+        if let Ok(mut b) = self.inner.bridge.lock() {
+            b.skip_until = Some(Instant::now() + d);
+        }
+    }
+
     /// Finishes the recording: stops reading the screen, flushes the encoder
     /// and closes the file, then reports `Finished`. Safe to call repeatedly.
     pub fn stop(&self) {
         stop(&self.inner);
+    }
+
+    /// How long after start the first frame was accepted (tests only).
+    #[cfg(test)]
+    pub fn first_push_after_for_test(&self) -> Option<Duration> {
+        self.inner.bridge.lock().ok()?.first_push_after
     }
 
     /// Simulates the screen share ending on its own.
@@ -870,5 +903,28 @@ mod tests {
                 "{events:?}"
             );
         });
+    }
+
+    #[test]
+    fn initial_frames_can_be_skipped() {
+        with_source(
+            Source::Test {
+                width: 640,
+                height: 360,
+            },
+            |ctx, rec, ev, out| {
+                rec.skip_initial(Duration::from_millis(500));
+                run_until(ctx, Duration::from_secs(2), || false);
+                let first = rec.first_push_after_for_test().unwrap();
+                assert!(
+                    first >= Duration::from_millis(450),
+                    "first frame accepted after {first:?}"
+                );
+                rec.stop();
+                run_until(ctx, Duration::from_secs(10), || finished(ev));
+                // The opening is filled with the first clean frame, so the video is still full length.
+                assert!(inspect(out, "matroskademux").video.unwrap().buffers >= 45);
+            },
+        );
     }
 }
