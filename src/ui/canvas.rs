@@ -1,5 +1,5 @@
-//! Draws the overlay for one monitor over the live screen: the dim, the
-//! selection border, its corner handles and the size readout. It holds no
+//! Draws the overlay for one monitor: the frozen frame, the dim, the selection
+//! border, its corner handles and the size readout. It holds no
 //! logic of its own; everything comes from the shared `OverlayState`.
 
 use super::overlay::OverlayState;
@@ -71,10 +71,12 @@ fn grect(r: &Rect) -> graphene::Rect {
 }
 
 fn draw(widget: &SelectionCanvas, snapshot: &gtk::Snapshot, state: &OverlayState, monitor: usize) {
-    if state.veiled {
-        return;
-    }
     let full = Rect::new(0.0, 0.0, f64::from(widget.width()), f64::from(widget.height()));
+    // The frozen frame covers the whole layout; place this monitor's part.
+    let bounds = state.layout.bounds();
+    let m = &state.layout.monitors[monitor].logical;
+    let frame = Rect::new(bounds.x - m.x, bounds.y - m.y, bounds.w, bounds.h);
+    snapshot.append_scaled_texture(&state.frozen.texture, gsk::ScalingFilter::Nearest, &grect(&frame));
     match state.source {
         Source::Screen if state.screen_monitor == monitor => {
             snapshot.append_border(&gsk::RoundedRect::from_rect(grect(&full), 0.0), &[4.0; 4], &[WHITE; 4]);

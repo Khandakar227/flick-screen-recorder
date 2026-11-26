@@ -6,8 +6,8 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Idle,
-    Selecting,
     Grabbing,
+    Selecting,
     Saving,
 }
 
@@ -23,11 +23,10 @@ pub enum Event {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    ShowOverlay,
-    /// Make the overlay invisible but keep it focused (clipboard needs focus).
-    VeilOverlay,
-    /// Grab the screen once the veiled frame is on screen.
+    /// Grab one frame of the screen.
     StartGrab,
+    /// Show the overlay over the frozen frame.
+    ShowOverlay,
     /// Crop, set the clipboard (overlay still focused), then save in the background.
     StartSave,
     HideOverlay,
@@ -58,11 +57,11 @@ impl Controller {
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
         use Effect::*;
         let (next, effects) = match (self.state, event) {
-            (State::Idle, Event::ScreenshotRequested) => (State::Selecting, vec![ShowOverlay]),
-            (State::Selecting, Event::Capture) => (State::Grabbing, vec![VeilOverlay, StartGrab]),
+            (State::Idle, Event::ScreenshotRequested) => (State::Grabbing, vec![StartGrab]),
+            (State::Grabbing, Event::GrabFinished(Ok(()))) => (State::Selecting, vec![ShowOverlay]),
+            (State::Grabbing, Event::GrabFinished(Err(m))) => (State::Idle, vec![NotifyError(m)]),
+            (State::Selecting, Event::Capture) => (State::Saving, vec![StartSave, HideOverlay]),
             (State::Selecting, Event::Cancel) => (State::Idle, vec![HideOverlay]),
-            (State::Grabbing, Event::GrabFinished(Ok(()))) => (State::Saving, vec![StartSave, HideOverlay]),
-            (State::Grabbing, Event::GrabFinished(Err(m))) => (State::Idle, vec![HideOverlay, NotifyError(m)]),
             (State::Saving, Event::SaveFinished(Ok(p))) => (State::Idle, vec![NotifySaved(p)]),
             (State::Saving, Event::SaveFinished(Err(m))) => (State::Idle, vec![NotifyError(m)]),
             (s, _) => (s, vec![]),
@@ -77,59 +76,56 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn selecting() -> Controller {
+    fn grabbing() -> Controller {
         let mut c = Controller::new();
         c.handle(Event::ScreenshotRequested);
         c
     }
 
-    fn grabbing() -> Controller {
-        let mut c = selecting();
-        c.handle(Event::Capture);
-        c
-    }
-
-    fn saving() -> Controller {
+    fn selecting() -> Controller {
         let mut c = grabbing();
         c.handle(Event::GrabFinished(Ok(())));
         c
     }
 
+    fn saving() -> Controller {
+        let mut c = selecting();
+        c.handle(Event::Capture);
+        c
+    }
+
     #[test]
-    fn print_opens_overlay() {
+    fn print_starts_grab() {
         let mut c = Controller::new();
-        assert_eq!(c.handle(Event::ScreenshotRequested), vec![Effect::ShowOverlay]);
+        assert_eq!(c.handle(Event::ScreenshotRequested), vec![Effect::StartGrab]);
+        assert_eq!(c.state(), State::Grabbing);
+    }
+
+    #[test]
+    fn grab_ok_shows_overlay() {
+        let mut c = grabbing();
+        assert_eq!(c.handle(Event::GrabFinished(Ok(()))), vec![Effect::ShowOverlay]);
         assert_eq!(c.state(), State::Selecting);
     }
 
     #[test]
-    fn capture_veils_then_grabs() {
+    fn grab_error_notifies() {
+        let mut c = grabbing();
+        assert_eq!(c.handle(Event::GrabFinished(Err("denied".into()))), vec![Effect::NotifyError("denied".into())]);
+        assert_eq!(c.state(), State::Idle);
+    }
+
+    #[test]
+    fn capture_saves_before_hiding() {
         let mut c = selecting();
-        assert_eq!(c.handle(Event::Capture), vec![Effect::VeilOverlay, Effect::StartGrab]);
-        assert_eq!(c.state(), State::Grabbing);
+        assert_eq!(c.handle(Event::Capture), vec![Effect::StartSave, Effect::HideOverlay]);
+        assert_eq!(c.state(), State::Saving);
     }
 
     #[test]
     fn cancel_hides() {
         let mut c = selecting();
         assert_eq!(c.handle(Event::Cancel), vec![Effect::HideOverlay]);
-        assert_eq!(c.state(), State::Idle);
-    }
-
-    #[test]
-    fn grab_ok_saves_before_hiding() {
-        let mut c = grabbing();
-        assert_eq!(c.handle(Event::GrabFinished(Ok(()))), vec![Effect::StartSave, Effect::HideOverlay]);
-        assert_eq!(c.state(), State::Saving);
-    }
-
-    #[test]
-    fn grab_error_hides_and_notifies() {
-        let mut c = grabbing();
-        assert_eq!(
-            c.handle(Event::GrabFinished(Err("denied".into()))),
-            vec![Effect::HideOverlay, Effect::NotifyError("denied".into())]
-        );
         assert_eq!(c.state(), State::Idle);
     }
 
@@ -156,11 +152,11 @@ mod tests {
         let mut c = Controller::new();
         c.handle(Event::ScreenshotRequested);
         assert_eq!(c.handle(Event::ScreenshotRequested), vec![]);
-        assert_eq!(c.state(), State::Selecting);
-        c.handle(Event::Capture);
-        assert_eq!(c.handle(Event::ScreenshotRequested), vec![]);
         assert_eq!(c.state(), State::Grabbing);
         c.handle(Event::GrabFinished(Ok(())));
+        assert_eq!(c.handle(Event::ScreenshotRequested), vec![]);
+        assert_eq!(c.state(), State::Selecting);
+        c.handle(Event::Capture);
         assert_eq!(c.handle(Event::ScreenshotRequested), vec![]);
         assert_eq!(c.state(), State::Saving);
     }

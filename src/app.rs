@@ -1,12 +1,41 @@
+use crate::capture;
+use crate::config::{self, Config, UiState};
+use crate::controller::{Controller, Effect, Event};
+use crate::geometry::{image_scale, Layout};
+use crate::notify;
+use crate::output::screenshots_dir;
+use crate::portal;
+use crate::selection;
+use crate::timing;
+use crate::ui::{layout_from_display, CaptureTarget, Frozen, Overlay, UiCommand};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
 
 pub const APP_ID: &str = "io.github.flick.Flick";
+
+/// Everything the running instance knows between events.
+#[derive(Default)]
+struct AppState {
+    controller: Controller,
+    config: Config,
+    overlay: Option<Overlay>,
+    /// The frozen frame being selected from, and the monitor(s) it covers.
+    frozen: Option<Rc<Frozen>>,
+    layout: Option<Layout>,
+    /// What the user chose when pressing capture.
+    target: Option<CaptureTarget>,
+    activation_token: Option<String>,
+}
+
+type Shared = Rc<RefCell<AppState>>;
 
 pub fn run() -> glib::ExitCode {
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::SEND_ENVIRONMENT)
         .build();
 
     add_flag(&app, "screenshot", "Open the screenshot overlay");
@@ -14,8 +43,11 @@ pub fn run() -> glib::ExitCode {
     add_flag(&app, "background", "Start Flick in the background");
     add_flag(&app, "quit", "Quit the running Flick");
 
-    app.connect_startup(on_startup);
-    app.connect_command_line(handle_command_line);
+    let state: Shared = Rc::new(RefCell::new(AppState::default()));
+    let st = state.clone();
+    app.connect_startup(move |app| on_startup(app, &st));
+    let st = state.clone();
+    app.connect_command_line(move |app, cmd| handle_command_line(app, cmd, &st));
     app.run()
 }
 
@@ -30,24 +62,23 @@ fn add_flag(app: &adw::Application, name: &str, description: &str) {
     );
 }
 
-fn on_startup(app: &adw::Application) {
+fn on_startup(app: &adw::Application, st: &Shared) {
     // Keep running with no windows; `--quit` ends the process.
     std::mem::forget(app.hold());
-
-    crate::notify::register_actions(app);
+    notify::register_actions(app);
+    if let Err(e) = gstreamer::init() {
+        eprintln!("flick: GStreamer failed to start: {e}");
+    }
+    st.borrow_mut().config = config::load(&config::config_path());
 
     let provider = gtk::CssProvider::new();
     provider.load_from_string(include_str!("ui/style.css"));
     if let Some(display) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 }
 
-fn handle_command_line(app: &adw::Application, cmd: &gio::ApplicationCommandLine) -> i32 {
+fn handle_command_line(app: &adw::Application, cmd: &gio::ApplicationCommandLine, st: &Shared) -> i32 {
     let opts = cmd.options_dict();
     if opts.contains("quit") {
         app.quit();
@@ -57,7 +88,182 @@ fn handle_command_line(app: &adw::Application, cmd: &gio::ApplicationCommandLine
         eprintln!("flick: restore requested");
     } else {
         // `--screenshot`, or no option at all.
-        eprintln!("flick: screenshot requested");
+        if let Some(t0) = cmd.getenv("FLICK_T0").and_then(|v| v.as_str().parse().ok()) {
+            timing::set_t0(t0);
+        }
+        timing::mark("request-received");
+        let token = cmd.getenv("XDG_ACTIVATION_TOKEN").or_else(|| cmd.getenv("DESKTOP_STARTUP_ID"));
+        st.borrow_mut().activation_token = token.map(|t| t.to_string());
+        dispatch(app, st, Event::ScreenshotRequested);
     }
     0
+}
+
+/// Feeds one event to the controller and carries out the resulting effects.
+fn dispatch(app: &adw::Application, st: &Shared, event: Event) {
+    let effects = st.borrow_mut().controller.handle(event);
+    for effect in effects {
+        run_effect(app, st, effect);
+    }
+}
+
+fn run_effect(app: &adw::Application, st: &Shared, effect: Effect) {
+    match effect {
+        Effect::StartGrab => start_grab(app, st),
+        Effect::ShowOverlay => show_overlay(app, st),
+        Effect::StartSave => start_save(app, st),
+        Effect::HideOverlay => hide_overlay(st),
+        Effect::NotifySaved(path) => notify::notify_saved(app, path.as_deref()),
+        Effect::NotifyError(message) => notify::notify_error(app, &message),
+    }
+}
+
+fn start_grab(app: &adw::Application, st: &Shared) {
+    let app = app.clone();
+    let st = st.clone();
+    glib::MainContext::default().spawn_local(async move {
+        let mut ui_state: UiState = config::load(&config::state_path());
+        let result = portal::grab_screen(ui_state.screencast_token.clone()).await;
+        timing::mark("grabbed");
+        let event = match result {
+            Ok(grab) => {
+                if grab.token.is_some() && grab.token != ui_state.screencast_token {
+                    ui_state.screencast_token = grab.token.clone();
+                    if let Err(e) = config::save(&config::state_path(), &ui_state) {
+                        eprintln!("flick: can't remember the screen choice: {e}");
+                    }
+                }
+                match frozen_layout(grab.stream_origin, grab.image.width, grab.image.height) {
+                    Some(layout) => {
+                        let image = Rc::new(grab.image);
+                        let texture = capture::to_texture(&image);
+                        let mut s = st.borrow_mut();
+                        s.frozen = Some(Rc::new(Frozen { image, texture }));
+                        s.layout = Some(layout);
+                        Event::GrabFinished(Ok(()))
+                    }
+                    None => Event::GrabFinished(Err("Screen layout changed; try again.".into())),
+                }
+            }
+            Err(message) => Event::GrabFinished(Err(message)),
+        };
+        dispatch(&app, &st, event);
+    });
+}
+
+/// The monitor the frame came from, as a one-monitor layout, if the frame's
+/// size fits that monitor.
+fn frozen_layout(origin: Option<(i32, i32)>, image_w: u32, image_h: u32) -> Option<Layout> {
+    let display = gdk::Display::default()?;
+    let all = layout_from_display(&display);
+    let monitor = origin
+        .and_then(|(x, y)| {
+            all.monitors
+                .iter()
+                .find(|m| m.logical.x == f64::from(x) && m.logical.y == f64::from(y))
+        })
+        .or(all.monitors.first())?
+        .clone();
+    let layout = Layout { monitors: vec![monitor] };
+    image_scale(&layout.bounds(), image_w, image_h).ok()?;
+    Some(layout)
+}
+
+fn show_overlay(app: &adw::Application, st: &Shared) {
+    let (frozen, layout, token) = {
+        let mut s = st.borrow_mut();
+        let token = s.activation_token.take();
+        (s.frozen.clone(), s.layout.clone(), token)
+    };
+    let (Some(frozen), Some(layout)) = (frozen, layout) else { return };
+    let ui_state: UiState = config::load(&config::state_path());
+    let initial = ui_state.last_selection.as_ref().and_then(|s| selection::restore(s, &layout));
+
+    let weak = Rc::downgrade(st);
+    let app_for_cmd = app.clone();
+    let on_command: Rc<dyn Fn(UiCommand)> = Rc::new(move |command| {
+        let Some(st) = weak.upgrade() else { return };
+        match command {
+            UiCommand::Capture(target) => {
+                timing::mark("capture-pressed");
+                st.borrow_mut().target = Some(target);
+                dispatch(&app_for_cmd, &st, Event::Capture);
+            }
+            UiCommand::Cancel => dispatch(&app_for_cmd, &st, Event::Cancel),
+        }
+    });
+
+    let overlay = Overlay::show(app, frozen, layout, initial, token, on_command);
+    if let Some(clock) = overlay.panel_window().and_then(|w| w.frame_clock()) {
+        let first = Cell::new(true);
+        clock.connect_after_paint(move |_| {
+            if first.replace(false) {
+                timing::mark("overlay-visible");
+            }
+        });
+    }
+    let mut s = st.borrow_mut();
+    s.overlay = Some(overlay);
+    s.target = None;
+}
+
+fn start_save(app: &adw::Application, st: &Shared) {
+    let (frozen, layout, target, dir) = {
+        let mut s = st.borrow_mut();
+        let dir = save_dir(&s.config);
+        (s.frozen.take(), s.layout.take(), s.target.take(), dir)
+    };
+    let weak = Rc::downgrade(st);
+    let app = app.clone();
+    let done = move |result: Result<Option<PathBuf>, String>| {
+        timing::mark("saved");
+        if let Some(st) = weak.upgrade() {
+            dispatch(&app, &st, Event::SaveFinished(result));
+        }
+    };
+    let (Some(frozen), Some(layout), Some(target)) = (frozen, layout, target) else {
+        glib::idle_add_local_once(move || done(Err("Nothing to save.".into())));
+        return;
+    };
+    crate::sound::play_capture_sound();
+    let (w, h) = (frozen.image.width, frozen.image.height);
+    let bounds = layout.bounds();
+    let scale = image_scale(&bounds, w, h).unwrap_or(1.0);
+    let px = capture::target_px(&target, &layout, &bounds, scale, w, h);
+    capture::store(&frozen.image, px, dir, done);
+}
+
+fn hide_overlay(st: &Shared) {
+    let overlay = {
+        let mut s = st.borrow_mut();
+        if s.controller.state() == crate::controller::State::Idle {
+            // Cancelled: the frozen frame is no longer needed.
+            s.frozen = None;
+            s.layout = None;
+        }
+        s.overlay.take()
+    };
+    if let Some(overlay) = overlay {
+        if let Some(selection) = overlay.saved_selection() {
+            let path = config::state_path();
+            let mut ui_state: UiState = config::load(&path);
+            ui_state.last_selection = Some(selection);
+            if let Err(e) = config::save(&path, &ui_state) {
+                eprintln!("flick: can't remember the selection: {e}");
+            }
+        }
+        overlay.close();
+    }
+}
+
+/// Where screenshots go, or `None` if GNOME's lockdown setting disables saving.
+fn save_dir(config: &Config) -> Option<PathBuf> {
+    let lockdown = gio::Settings::new("org.gnome.desktop.lockdown");
+    if lockdown.boolean("disable-save-to-disk") {
+        return None;
+    }
+    Some(config.screenshot_dir.clone().unwrap_or_else(|| {
+        let pictures = glib::user_special_dir(glib::UserDirectory::Pictures);
+        screenshots_dir(pictures.as_deref(), &glib::home_dir())
+    }))
 }

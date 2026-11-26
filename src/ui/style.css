@@ -1,6 +1,6 @@
-/* The capture overlay is transparent: the live screen shows through. */
+/* The capture overlay is drawn over a frozen frame of the screen. */
 window.flick-overlay {
-  background-color: transparent;
+  background-color: black;
   box-shadow: none;
 }
 

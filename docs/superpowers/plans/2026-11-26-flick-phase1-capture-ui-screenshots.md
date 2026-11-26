@@ -59,6 +59,39 @@ Failure modes the spec implies but no ordinary test would hit, most likely first
 
 ---
 
+## Revision (2026-11-26, after spikes S5b and S7 — supersedes conflicting text below)
+
+The live overlay is impossible on GNOME 46 (it draws nothing behind a fullscreen window). The user chose a **frozen overlay from one ScreenCast frame, keeping GNOME's sharing pill**. Changes to the tasks below:
+
+- **Task 8 (controller):** grab first.
+
+  | From | Event | To | Effects |
+  |---|---|---|---|
+  | Idle | ScreenshotRequested | Grabbing | `[StartGrab]` |
+  | Grabbing | GrabFinished(Ok) | Selecting | `[ShowOverlay]` |
+  | Grabbing | GrabFinished(Err(m)) | Idle | `[NotifyError(m)]` |
+  | Selecting | Capture | Saving | `[StartSave, HideOverlay]` |
+  | Selecting | Cancel | Idle | `[HideOverlay]` |
+  | Saving | SaveFinished(…) | Idle | `[NotifySaved]` / `[NotifyError]` |
+
+  `VeilOverlay` is removed. The tests become `print_starts_grab`, `grab_ok_shows_overlay`, `grab_error_notifies`, `capture_saves_before_hiding` (asserts exactly `[StartSave, HideOverlay]`), `cancel_hides`, `save_ok_notifies`, `save_error_notifies`, `print_while_busy_is_ignored`, `stray_events_are_ignored`.
+- **Task 10 (grab):** `portal::grab_screen(token: Option<String>) -> Result<Grab, String>`. It uses a ScreenCast session:
+  - monitor source, `CursorMode::Hidden`, `PersistMode::ExplicitlyRevoked`, the saved restore token
+  - one frame through `pipewiresrc fd=… path=… always-copy=true ! videoconvert ! video/x-raw,format=RGBA ! appsink max-buffers=1 drop=true sync=false`
+  - then the session is closed
+
+  `Grab { image: RgbaImage, token: Option<String>, stream_origin: Option<(i32, i32)> }`. The pure helper `pack_rgba(w, h, stride, data) -> RgbaImage` drops row padding (test `pack_rgba_drops_row_padding`). `uri_to_path` and the Screenshot portal are removed. `gstreamer` and `gstreamer-app` 0.23 become dependencies.
+- **Task 11 (overlay):**
+  - `Overlay::show(app, frozen: Rc<Frozen>, layout, initial, token, on_command)`, with `Frozen { image: Rc<RgbaImage>, texture: gdk::Texture }`.
+  - The canvas first draws the frozen texture over the whole window with `append_scaled_texture` (Nearest).
+  - Windows are matched to GDK monitors **by connector**, and the layout holds only the streamed monitor.
+  - `veil` is removed.
+- **Task 13 (wiring):**
+  - `StartGrab` runs `grab_screen` with the token from `UiState.screencast_token` (a new `Option<String>` field), saving any new token. The streamed monitor is the GDK monitor whose origin equals `stream_origin` (default: the first monitor).
+  - `capture::store(image: &RgbaImage, px, dir, done)` always encodes; there's no PNG to reuse.
+  - Targets: hotkey → frozen overlay visible ≤ 200 ms; capture → clipboard set and file saved ≤ 150 ms.
+- **Global constraint "No GStreamer in Phase 1"** no longer applies. GStreamer is initialised once at startup; idle must still be 0% CPU.
+
 ## File structure
 
 ```

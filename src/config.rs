@@ -29,6 +29,8 @@ pub struct SavedShortcuts {
 #[serde(default)]
 pub struct UiState {
     pub last_selection: Option<SavedSelection>,
+    /// GNOME's restore token for the remembered screen share.
+    pub screencast_token: Option<String>,
 }
 
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
@@ -94,6 +96,7 @@ mod tests {
         let p = t.path().join("x/y/state.toml");
         let s = UiState {
             last_selection: Some(SavedSelection { connector: "eDP-1".into(), x: 1., y: 2., w: 3., h: 4. }),
+            screencast_token: Some("token".into()),
         };
         save(&p, &s).unwrap();
         assert_eq!(load::<UiState>(&p), s);
