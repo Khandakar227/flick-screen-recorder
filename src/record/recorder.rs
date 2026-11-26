@@ -1,0 +1,431 @@
+//! Records a screen share (or, in tests, a moving test pattern) to an `.mkv`.
+//!
+//! Two pipelines joined by a small bridge: the source pipeline hands frames to
+//! an appsink; the bridge passes the very same buffers to the encode pipeline's
+//! appsrc, labelled as system-memory BGRx and carrying a crop meta. VA imports
+//! the DMA-BUFs directly (spike S2b), so pixels never pass through the CPU.
+
+use super::encoder::Encoder;
+use super::pipeline::{encode_description, source_description, test_source_description};
+use super::region::{rescale_crop, Crop};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+use gtk::glib;
+use std::cell::{Cell, RefCell};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub enum Source {
+    ScreenShare { fd: OwnedFd, node: u32 },
+    Test { width: u32, height: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecorderEvent {
+    /// The first frame reached the encoder.
+    Started,
+    /// The screen share ended on its own (e.g. GNOME's "Stop sharing").
+    SourceEnded,
+    /// The `.mkv` is closed; `Err` if writing failed (the file keeps what was written).
+    Finished(Result<PathBuf, String>),
+}
+
+/// How long `stop` waits for the encoder to flush before closing anyway.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bus message the bridge posts when the first frame has been pushed.
+const STARTED: &str = "flick-recording-started";
+
+/// State shared with the bridge, which runs on a GStreamer streaming thread.
+struct Bridge {
+    crop: Crop,
+    size: (u32, u32),
+    crops_with_meta: bool,
+    started: bool,
+}
+
+struct Inner {
+    source: gst::Pipeline,
+    encode: gst::Pipeline,
+    appsrc: gst_app::AppSrc,
+    out: PathBuf,
+    on_event: Rc<dyn Fn(RecorderEvent)>,
+    started: Cell<bool>,
+    stopping: Cell<bool>,
+    source_ended: Cell<bool>,
+    finished: Cell<bool>,
+    failure: RefCell<Option<String>>,
+    /// The PipeWire connection; closed once the recording is finished.
+    fd: RefCell<Option<OwnedFd>>,
+    watches: RefCell<Vec<gst::bus::BusWatchGuard>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.source.set_state(gst::State::Null);
+        let _ = self.encode.set_state(gst::State::Null);
+    }
+}
+
+pub struct Recorder {
+    inner: Rc<Inner>,
+}
+
+fn launch(description: &str) -> Result<gst::Pipeline, String> {
+    gst::parse::launch(description)
+        .map_err(|e| format!("Couldn't set up the recording: {e}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "Couldn't set up the recording.".to_string())
+}
+
+fn caps_size(caps: &gst::CapsRef) -> Option<(u32, u32)> {
+    let s = caps.structure(0)?;
+    Some((s.get::<i32>("width").ok()? as u32, s.get::<i32>("height").ok()? as u32))
+}
+
+fn bgrx_caps((w, h): (u32, u32)) -> gst::Caps {
+    gst::Caps::builder("video/x-raw")
+        .field("format", "BGRx")
+        .field("width", w as i32)
+        .field("height", h as i32)
+        .field("framerate", gst::Fraction::new(0, 1))
+        .build()
+}
+
+impl Recorder {
+    pub fn start(
+        source: Source,
+        stream: (u32, u32),
+        crop: Crop,
+        encoder: Encoder,
+        out_mkv: PathBuf,
+        on_event: Rc<dyn Fn(RecorderEvent)>,
+    ) -> Result<Recorder, String> {
+        let encode = launch(&encode_description(encoder, stream, crop, &out_mkv)?)?;
+        let (source_desc, fd) = match source {
+            Source::ScreenShare { fd, node } => (source_description(fd.as_raw_fd(), node), Some(fd)),
+            Source::Test { width, height } => (test_source_description(width, height), None),
+        };
+        let source = launch(&source_desc)?;
+        let appsrc = encode
+            .by_name("src")
+            .and_downcast::<gst_app::AppSrc>()
+            .ok_or("Couldn't set up the recording.")?;
+        let sink = source
+            .by_name("sink")
+            .and_downcast::<gst_app::AppSink>()
+            .ok_or("Couldn't set up the recording.")?;
+
+        let bridge = Arc::new(Mutex::new(Bridge {
+            crop,
+            size: stream,
+            crops_with_meta: encoder.crops_with_meta(),
+            started: false,
+        }));
+        let to = appsrc.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let mut buffer = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
+                    let first = {
+                        let mut b = bridge.lock().map_err(|_| gst::FlowError::Error)?;
+                        if let Some(size) = sample.caps().and_then(caps_size) {
+                            if size != b.size {
+                                b.crop = rescale_crop(b.crop, b.size, size);
+                                b.size = size;
+                                to.set_caps(Some(&bgrx_caps(size)));
+                            }
+                        }
+                        let buf = buffer.make_mut();
+                        // appsrc stamps buffers with the running time as they arrive.
+                        buf.set_pts(gst::ClockTime::NONE);
+                        buf.set_dts(gst::ClockTime::NONE);
+                        if b.crops_with_meta {
+                            let c = b.crop;
+                            match buf.meta_mut::<gst_video::VideoCropMeta>() {
+                                Some(mut meta) => meta.set_rect((c.x, c.y, c.w, c.h)),
+                                None => {
+                                    gst_video::VideoCropMeta::add(buf, (c.x, c.y, c.w, c.h));
+                                }
+                            }
+                        }
+                        !std::mem::replace(&mut b.started, true)
+                    };
+                    to.push_buffer(buffer)?;
+                    if first {
+                        let msg = gst::message::Application::builder(gst::Structure::new_empty(STARTED))
+                            .src(&to)
+                            .build();
+                        let _ = to.post_message(msg);
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+
+        let inner = Rc::new(Inner {
+            source,
+            encode,
+            appsrc,
+            out: out_mkv,
+            on_event,
+            started: Cell::new(false),
+            stopping: Cell::new(false),
+            source_ended: Cell::new(false),
+            finished: Cell::new(false),
+            failure: RefCell::new(None),
+            fd: RefCell::new(fd),
+            watches: RefCell::new(Vec::new()),
+        });
+        watch_buses(&inner)?;
+        inner
+            .encode
+            .set_state(gst::State::Playing)
+            .map_err(|_| "Couldn't start the encoder.".to_string())?;
+        inner
+            .source
+            .set_state(gst::State::Playing)
+            .map_err(|_| "Couldn't read the screen.".to_string())?;
+        Ok(Recorder { inner })
+    }
+
+    /// Finishes the recording: stops reading the screen, flushes the encoder
+    /// and closes the file, then reports `Finished`. Safe to call repeatedly.
+    pub fn stop(&self) {
+        stop(&self.inner);
+    }
+
+    /// Simulates the screen share ending on its own.
+    #[cfg(test)]
+    pub fn end_source_for_test(&self) {
+        self.inner.source.send_event(gst::event::Eos::new());
+    }
+
+    /// Simulates Flick being killed: both pipelines stop without flushing.
+    #[cfg(test)]
+    pub fn kill_for_test(&self) {
+        let _ = self.inner.source.set_state(gst::State::Null);
+        let _ = self.inner.encode.set_state(gst::State::Null);
+    }
+}
+
+fn watch_buses(inner: &Rc<Inner>) -> Result<(), String> {
+    let weak: Weak<Inner> = Rc::downgrade(inner);
+    let source_watch = inner
+        .source
+        .bus()
+        .ok_or("Couldn't watch the screen share.")?
+        .add_watch_local(move |_, msg| {
+            let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if matches!(msg.view(), gst::MessageView::Eos(_) | gst::MessageView::Error(_)) {
+                if !inner.stopping.get() && !inner.source_ended.replace(true) {
+                    (inner.on_event)(RecorderEvent::SourceEnded);
+                }
+                stop(&inner);
+            }
+            glib::ControlFlow::Continue
+        })
+        .map_err(|e| e.to_string())?;
+
+    let weak: Weak<Inner> = Rc::downgrade(inner);
+    let encode_watch = inner
+        .encode
+        .bus()
+        .ok_or("Couldn't watch the encoder.")?
+        .add_watch_local(move |_, msg| {
+            let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
+            match msg.view() {
+                gst::MessageView::Application(a) if a.structure().is_some_and(|s| s.name() == STARTED) => {
+                    if !inner.started.replace(true) {
+                        (inner.on_event)(RecorderEvent::Started);
+                    }
+                }
+                gst::MessageView::Eos(_) => finish(&inner),
+                gst::MessageView::Error(e) => {
+                    inner.failure.borrow_mut().get_or_insert_with(|| e.error().to_string());
+                    // An errored pipeline sends no EOS: close what was written now.
+                    finish(&inner);
+                }
+                _ => {}
+            }
+            glib::ControlFlow::Continue
+        })
+        .map_err(|e| e.to_string())?;
+    inner.watches.borrow_mut().extend([source_watch, encode_watch]);
+    Ok(())
+}
+
+fn stop(inner: &Rc<Inner>) {
+    if inner.stopping.replace(true) || inner.finished.get() {
+        return;
+    }
+    let _ = inner.source.set_state(gst::State::Null);
+    let _ = inner.appsrc.end_of_stream();
+    let weak = Rc::downgrade(inner);
+    glib::timeout_add_local_once(STOP_TIMEOUT, move || {
+        if let Some(inner) = weak.upgrade() {
+            finish(&inner);
+        }
+    });
+}
+
+fn finish(inner: &Rc<Inner>) {
+    if inner.finished.replace(true) {
+        return;
+    }
+    let _ = inner.source.set_state(gst::State::Null);
+    let _ = inner.encode.set_state(gst::State::Null);
+    inner.fd.borrow_mut().take();
+    let result = match inner.failure.borrow().clone() {
+        Some(message) => Err(format!("The recording stopped: {message}")),
+        None => Ok(inner.out.clone()),
+    };
+    (inner.on_event)(RecorderEvent::Finished(result));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::encoder::pick_installed;
+    use crate::record::region::Crop;
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    use gtk::glib;
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    type Events = Rc<RefCell<Vec<RecorderEvent>>>;
+
+    fn run_until(ctx: &glib::MainContext, max: Duration, done: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !done() && t.elapsed() < max {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn finished(ev: &Events) -> bool {
+        ev.borrow().iter().any(|e| matches!(e, RecorderEvent::Finished(_)))
+    }
+
+    /// Decodes `path` and returns (frames, width, height).
+    fn decode(path: &Path) -> (u64, i32, i32) {
+        let p = gst::parse::launch(&format!(
+            "filesrc location=\"{}\" ! matroskademux ! h264parse ! avdec_h264 ! fakesink name=sink",
+            path.display()
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let count = std::sync::Arc::new(std::sync::Mutex::new((0u64, 0i32, 0i32)));
+        let c = count.clone();
+        let pad = p.by_name("sink").unwrap().static_pad("sink").unwrap();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
+            let mut c = c.lock().unwrap();
+            c.0 += 1;
+            if let Some(s) = pad.current_caps().and_then(|caps| caps.structure(0).map(|s| s.to_owned())) {
+                c.1 = s.get("width").unwrap_or(0);
+                c.2 = s.get("height").unwrap_or(0);
+            }
+            gst::PadProbeReturn::Ok
+        });
+        p.set_state(gst::State::Playing).unwrap();
+        let _ = p.bus().unwrap().timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos, gst::MessageType::Error]);
+        p.set_state(gst::State::Null).unwrap();
+        let c = *count.lock().unwrap();
+        c
+    }
+
+    /// Starts a test-source recording on a fresh main context and runs `body`.
+    fn with_recording(crop: Crop, body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path)) {
+        gst::init().unwrap();
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tmp.path().join("rec.mkv");
+            let events: Events = Rc::new(RefCell::new(Vec::new()));
+            let ev = events.clone();
+            let rec = Recorder::start(
+                Source::Test { width: 640, height: 360 },
+                (640, 360),
+                crop,
+                pick_installed().unwrap(),
+                out.clone(),
+                Rc::new(move |e| ev.borrow_mut().push(e)),
+            )
+            .unwrap();
+            body(&ctx, &rec, &events, &out);
+        })
+        .unwrap();
+    }
+
+    const FULL: Crop = Crop { x: 0, y: 0, w: 640, h: 360 };
+
+    #[test]
+    fn records_test_source_to_decodable_mkv() {
+        with_recording(FULL, |ctx, rec, ev, out| {
+            run_until(ctx, Duration::from_secs(2), || false);
+            assert_eq!(ev.borrow().first(), Some(&RecorderEvent::Started));
+            rec.stop();
+            run_until(ctx, Duration::from_secs(10), || finished(ev));
+            assert_eq!(ev.borrow().last(), Some(&RecorderEvent::Finished(Ok(out.to_path_buf()))));
+            let (frames, w, h) = decode(out);
+            assert!(frames >= 45, "only {frames} frames");
+            assert_eq!((w, h), (640, 360));
+        });
+    }
+
+    #[test]
+    fn crop_meta_sets_output_size() {
+        with_recording(Crop { x: 160, y: 90, w: 320, h: 180 }, |ctx, rec, ev, out| {
+            run_until(ctx, Duration::from_secs(1), || false);
+            rec.stop();
+            run_until(ctx, Duration::from_secs(10), || finished(ev));
+            let (_, w, h) = decode(out);
+            assert_eq!((w, h), (320, 180));
+        });
+    }
+
+    #[test]
+    fn source_end_finalizes_file() {
+        with_recording(FULL, |ctx, rec, ev, out| {
+            run_until(ctx, Duration::from_secs(1), || false);
+            rec.end_source_for_test();
+            run_until(ctx, Duration::from_secs(10), || finished(ev));
+            let events = ev.borrow();
+            assert!(events.contains(&RecorderEvent::SourceEnded), "{events:?}");
+            assert_eq!(events.last(), Some(&RecorderEvent::Finished(Ok(out.to_path_buf()))));
+            drop(events);
+            assert!(decode(out).0 >= 15);
+        });
+    }
+
+    #[test]
+    fn abrupt_stop_leaves_decodable_mkv() {
+        with_recording(FULL, |ctx, rec, _ev, out| {
+            run_until(ctx, Duration::from_secs(2), || false);
+            rec.kill_for_test();
+            let (frames, _, _) = decode(out);
+            assert!(frames >= 30, "only {frames} frames");
+        });
+    }
+
+    #[test]
+    fn stop_twice_is_harmless() {
+        with_recording(FULL, |ctx, rec, ev, _out| {
+            run_until(ctx, Duration::from_secs(1), || false);
+            rec.stop();
+            rec.stop();
+            run_until(ctx, Duration::from_secs(10), || finished(ev));
+            let n = ev.borrow().iter().filter(|e| matches!(e, RecorderEvent::Finished(_))).count();
+            assert_eq!(n, 1);
+        });
+    }
+}
