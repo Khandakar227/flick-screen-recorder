@@ -104,3 +104,15 @@ window.flick-overlay {
 .flick-panel .flick-pointer:checked {
   background-color: rgba(255, 255, 255, 0.25);
 }
+
+/* The mic toggle and its ▾ menu sit together like one control. */
+.flick-mic {
+  border-radius: 9999px;
+}
+
+.flick-mic-menu {
+  min-width: 22px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 9999px;
+}

@@ -5,6 +5,7 @@ use crate::geometry::{image_scale, Layout};
 use crate::notify;
 use crate::output::{reserve_pair, screencast_stem, screencasts_dir, screenshots_dir};
 use crate::portal::{self, ScreenShare};
+use crate::record::audio::{self, AudioChoice, MicChoice};
 use crate::record::encoder::{pick_installed, Encoder};
 use crate::record::finalize::remux;
 use crate::record::recorder::{Recorder, RecorderEvent, Source as RecordSource};
@@ -56,6 +57,8 @@ struct AppState {
     activation_token: Option<String>,
     /// Show Pointer as chosen for the recording being started.
     record_pointer: bool,
+    /// Sound as chosen for the recording being started.
+    record_audio: Option<AudioChoice>,
     /// The welcome window is open.
     first_run_open: bool,
     /// A recording is being started, running or finished (for error wording).
@@ -118,6 +121,11 @@ fn on_startup(app: &adw::Application, st: &Shared) {
     }
     st.borrow_mut().config = config::load(&config::config_path());
     give_back_record_key(st);
+    // The first mic listing takes ~0.3 s (GStreamer meets PipeWire); do it now,
+    // off the main thread, so the mic menu opens instantly later.
+    std::mem::drop(gio::spawn_blocking(|| {
+        let _ = audio::list_inputs();
+    }));
 
     let provider = gtk::CssProvider::new();
     provider.load_from_string(include_str!("ui/style.css"));
@@ -505,15 +513,18 @@ fn start_grab(app: &adw::Application, st: &Shared) {
     });
 }
 
-/// Remembers Show Pointer for the next recording.
-fn remember_record_pointer(pointer: bool) {
+/// Remembers Show Pointer and the sound choice for the next recording.
+fn remember_record_choices(pointer: bool, audio: &AudioChoice) {
     let path = config::state_path();
     let mut ui_state: UiState = config::load(&path);
-    if ui_state.record_pointer != Some(pointer) {
-        ui_state.record_pointer = Some(pointer);
-        if let Err(e) = config::save(&path, &ui_state) {
-            eprintln!("flick: can't remember Show Pointer: {e}");
-        }
+    ui_state.record_pointer = Some(pointer);
+    ui_state.record_desktop_audio = Some(audio.desktop);
+    ui_state.record_mic = Some(audio.mic.is_some());
+    if let Some(device) = &audio.mic {
+        ui_state.record_mic_device = Some(device.clone());
+    }
+    if let Err(e) = config::save(&path, &ui_state) {
+        eprintln!("flick: can't remember the recording choices: {e}");
     }
 }
 
@@ -566,6 +577,17 @@ fn show_overlay(app: &adw::Application, st: &Shared, mode: Mode) {
         .as_ref()
         .and_then(|s| selection::restore(s, &layout));
     let pointer = ui_state.record_pointer.unwrap_or(true);
+    let mic_device = ui_state
+        .record_mic_device
+        .clone()
+        .unwrap_or(MicChoice::Default);
+    let audio = AudioChoice {
+        desktop: ui_state.record_desktop_audio.unwrap_or(true),
+        mic: ui_state
+            .record_mic
+            .unwrap_or(false)
+            .then(|| mic_device.clone()),
+    };
 
     let weak = Rc::downgrade(st);
     let app_for_cmd = app.clone();
@@ -576,15 +598,17 @@ fn show_overlay(app: &adw::Application, st: &Shared, mode: Mode) {
                 target,
                 mode,
                 pointer,
+                audio,
             } => {
                 timing::mark("capture-pressed");
+                if mode == Mode::Record {
+                    remember_record_choices(pointer, &audio);
+                }
                 {
                     let mut s = st.borrow_mut();
                     s.target = Some(target);
                     s.record_pointer = pointer;
-                }
-                if mode == Mode::Record {
-                    remember_record_pointer(pointer);
+                    s.record_audio = Some(audio);
                 }
                 dispatch(&app_for_cmd, &st, Event::Capture(mode));
             }
@@ -593,7 +617,7 @@ fn show_overlay(app: &adw::Application, st: &Shared, mode: Mode) {
     });
 
     let overlay = Overlay::show(
-        app, frozen, layout, initial, token, mode, pointer, on_command,
+        app, frozen, layout, initial, token, mode, pointer, audio, mic_device, on_command,
     );
     if let Some(clock) = overlay.panel_window().and_then(|w| w.frame_clock()) {
         let first = Cell::new(true);

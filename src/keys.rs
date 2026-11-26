@@ -24,6 +24,10 @@ pub enum Command {
     ToggleMode,
     /// Show or hide the pointer in the recording.
     TogglePointer,
+    /// Record the microphone or not.
+    ToggleMic,
+    /// Record the desktop's sound or not.
+    ToggleDesktopAudio,
 }
 
 pub fn map_key(key: Key, mods: ModifierType, source: Source) -> Option<Command> {
@@ -49,6 +53,8 @@ pub fn map_key(key: Key, mods: ModifierType, source: Source) -> Option<Command> 
         Key::c | Key::C => Some(Command::SetSource(Source::Screen)),
         Key::v | Key::V => Some(Command::ToggleMode),
         Key::p | Key::P => Some(Command::TogglePointer),
+        Key::m | Key::M => Some(Command::ToggleMic),
+        Key::a | Key::A => Some(Command::ToggleDesktopAudio),
         Key::Left => arrow(Direction::Left, -1.0, 0.0),
         Key::Right => arrow(Direction::Right, 1.0, 0.0),
         Key::Up => arrow(Direction::Up, 0.0, -1.0),
@@ -142,7 +148,7 @@ mod tests {
 
     #[test]
     fn w_does_nothing() {
-        for k in [Key::w, Key::W, Key::a] {
+        for k in [Key::w, Key::W, Key::x] {
             assert_eq!(map_key(k, NONE, Source::Selection), None, "{k:?}");
         }
     }
@@ -167,5 +173,29 @@ mod tests {
                 Some(Command::TogglePointer)
             );
         }
+    }
+
+    #[test]
+    fn m_toggles_mic() {
+        assert_eq!(
+            map_key(Key::m, NONE, Source::Selection),
+            Some(Command::ToggleMic)
+        );
+        assert_eq!(
+            map_key(Key::M, ModifierType::SHIFT_MASK, Source::Screen),
+            Some(Command::ToggleMic)
+        );
+    }
+
+    #[test]
+    fn a_toggles_desktop_audio() {
+        assert_eq!(
+            map_key(Key::a, NONE, Source::Selection),
+            Some(Command::ToggleDesktopAudio)
+        );
+        assert_eq!(
+            map_key(Key::A, ModifierType::SHIFT_MASK, Source::Screen),
+            Some(Command::ToggleDesktopAudio)
+        );
     }
 }

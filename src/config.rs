@@ -1,6 +1,7 @@
 //! Settings (`~/.config/flick/config.toml`) and remembered UI state
 //! (`~/.local/state/flick/state.toml`). Missing or broken files mean defaults.
 
+use crate::record::audio::MicChoice;
 use crate::selection::SavedSelection;
 use gtk::glib;
 use serde::de::DeserializeOwned;
@@ -33,6 +34,12 @@ pub struct UiState {
     pub screencast_token: Option<String>,
     /// Show Pointer for recordings; `None` means on.
     pub record_pointer: Option<bool>,
+    /// Desktop sound for recordings; `None` means on.
+    pub record_desktop_audio: Option<bool>,
+    /// The microphone for recordings; `None` means off.
+    pub record_mic: Option<bool>,
+    /// Which microphone; `None` means the default input.
+    pub record_mic_device: Option<MicChoice>,
 }
 
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
@@ -112,6 +119,9 @@ mod tests {
             }),
             screencast_token: Some("token".into()),
             record_pointer: Some(false),
+            record_desktop_audio: Some(true),
+            record_mic: Some(true),
+            record_mic_device: Some(MicChoice::Device("alsa_input.builtin".into())),
         };
         save(&p, &s).unwrap();
         assert_eq!(load::<UiState>(&p), s);

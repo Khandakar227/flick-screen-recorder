@@ -5,11 +5,12 @@
 //! `SelectionModel` and `map_key`.
 
 use super::canvas::SelectionCanvas;
-use super::panel::Panel;
+use super::panel::{Panel, PanelActions};
 use crate::controller::Mode;
 use crate::geometry::{Layout, Monitor, Point, Rect};
 use crate::image::RgbaImage;
 use crate::keys::{map_key, Command, Source};
+use crate::record::audio::{AudioChoice, MicChoice};
 use crate::selection::{DragKind, Handle, SavedSelection, SelectionModel};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -36,11 +37,12 @@ pub struct Frozen {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
-    /// `pointer` only matters in record mode: GNOME draws the pointer when on.
+    /// `pointer` and `audio` only matter in record mode.
     Capture {
         target: CaptureTarget,
         mode: Mode,
         pointer: bool,
+        audio: AudioChoice,
     },
     Cancel,
 }
@@ -85,6 +87,10 @@ pub(crate) struct OverlayState {
     pub mode: Mode,
     /// Show Pointer, used in record mode.
     pub pointer: bool,
+    /// Sound for recordings: desktop sound, mic on, and which mic.
+    pub desktop_audio: bool,
+    pub mic: bool,
+    pub mic_device: MicChoice,
     /// The panel, so key presses can keep its toggles in step.
     pub panel: Option<Rc<Panel>>,
 }
@@ -112,6 +118,10 @@ impl OverlayState {
             target: self.target(),
             mode: self.mode,
             pointer: self.pointer,
+            audio: AudioChoice {
+                desktop: self.desktop_audio,
+                mic: self.mic.then(|| self.mic_device.clone()),
+            },
         }
     }
 
@@ -165,6 +175,8 @@ impl Overlay {
         activation_token: Option<String>,
         mode: Mode,
         pointer: bool,
+        audio: AudioChoice,
+        mic_device: MicChoice,
         on_command: Rc<dyn Fn(UiCommand)>,
     ) -> Overlay {
         let (sel_monitor, initial_rect) = match initial {
@@ -187,6 +199,9 @@ impl Overlay {
             canvases: Vec::new(),
             mode,
             pointer,
+            desktop_audio: audio.desktop,
+            mic: audio.mic.is_some(),
+            mic_device: audio.mic.clone().unwrap_or(mic_device),
             panel: None,
         }));
 
@@ -261,11 +276,40 @@ impl Overlay {
                 apply_pointer(&st, p);
             }
         });
-        let panel = Rc::new(Panel::new(
-            on_source, on_capture, on_close, on_mode, on_pointer,
-        ));
+        let weak = overlay.state();
+        let on_desktop_audio: Rc<dyn Fn(bool)> = Rc::new(move |on| {
+            if let Some(st) = weak.upgrade() {
+                apply_desktop_audio(&st, on);
+            }
+        });
+        let weak = overlay.state();
+        let on_mic: Rc<dyn Fn(bool)> = Rc::new(move |on| {
+            if let Some(st) = weak.upgrade() {
+                apply_mic(&st, on, None);
+            }
+        });
+        let weak = overlay.state();
+        let on_mic_device: Rc<dyn Fn(MicChoice)> = Rc::new(move |device| {
+            if let Some(st) = weak.upgrade() {
+                apply_mic(&st, true, Some(device));
+            }
+        });
+        let panel = Rc::new(Panel::new(PanelActions {
+            source: on_source,
+            capture: on_capture,
+            close: on_close,
+            mode: on_mode,
+            pointer: on_pointer,
+            desktop_audio: on_desktop_audio,
+            mic: on_mic,
+            mic_device: on_mic_device,
+        }));
         panel.set_mode(mode);
         panel.set_pointer(pointer);
+        {
+            let s = overlay.state.borrow();
+            panel.set_audio(s.desktop_audio, s.mic, &s.mic_device);
+        }
         overlay.add_decoration(&panel.widget());
         overlay.state.borrow_mut().panel = Some(panel);
         // Present the panel window last so it ends up with keyboard focus.
@@ -359,6 +403,53 @@ pub(crate) fn apply_mode(state: &Rc<RefCell<OverlayState>>, mode: Mode) {
     if let Some(p) = panel {
         p.set_mode(mode);
     }
+}
+
+/// Lets the panel show the current sound choice.
+fn sync_audio(state: &Rc<RefCell<OverlayState>>) {
+    let (panel, desktop, mic, device) = {
+        let s = state.borrow();
+        (
+            s.panel.clone(),
+            s.desktop_audio,
+            s.mic,
+            s.mic_device.clone(),
+        )
+    };
+    if let Some(p) = panel {
+        p.set_audio(desktop, mic, &device);
+    }
+}
+
+/// Turns desktop sound on or off (record mode only).
+pub(crate) fn apply_desktop_audio(state: &Rc<RefCell<OverlayState>>, on: bool) {
+    {
+        let mut s = state.borrow_mut();
+        if s.mode != Mode::Record || s.desktop_audio == on {
+            return;
+        }
+        s.desktop_audio = on;
+    }
+    sync_audio(state);
+}
+
+/// Turns the mic on or off (record mode only); `device` also picks which mic.
+pub(crate) fn apply_mic(state: &Rc<RefCell<OverlayState>>, on: bool, device: Option<MicChoice>) {
+    {
+        let mut s = state.borrow_mut();
+        if s.mode != Mode::Record {
+            return;
+        }
+        let device_changed = device.as_ref().is_some_and(|d| *d != s.mic_device);
+        if s.mic == on && !device_changed {
+            return;
+        }
+        s.mic = on;
+        if let Some(d) = device {
+            s.mic_device = d;
+        }
+    }
+    sync_audio(state);
 }
 
 /// Turns Show Pointer on or off (record mode only) and lets the panel know.
@@ -460,7 +551,14 @@ fn attach_input(
         let Some(st) = st.upgrade() else {
             return glib::Propagation::Proceed;
         };
-        let source = st.borrow().source;
+        let (source, menu_open) = {
+            let s = st.borrow();
+            (s.source, s.panel.as_ref().is_some_and(|p| p.menu_open()))
+        };
+        if menu_open {
+            // The mic menu handles its own keys (Esc closes just the menu).
+            return glib::Propagation::Proceed;
+        }
         let Some(command) = map_key(key, mods, source) else {
             return glib::Propagation::Proceed;
         };
@@ -479,6 +577,14 @@ fn attach_input(
             Command::TogglePointer => {
                 let next = !st.borrow().pointer;
                 apply_pointer(&st, next);
+            }
+            Command::ToggleMic => {
+                let next = !st.borrow().mic;
+                apply_mic(&st, next, None);
+            }
+            Command::ToggleDesktopAudio => {
+                let next = !st.borrow().desktop_audio;
+                apply_desktop_audio(&st, next);
             }
             Command::Cancel => cmd(UiCommand::Cancel),
             Command::SetSource(s) => apply_source(&st, s),
