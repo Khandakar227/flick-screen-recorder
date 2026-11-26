@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Flick
+Comment=Take screenshots and record your screen
+Exec=@BIN@
+Icon=camera-photo
+Type=Application
+Categories=Utility;GTK;
+StartupNotify=true
