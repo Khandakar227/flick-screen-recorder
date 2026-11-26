@@ -42,6 +42,36 @@ pub fn save_screenshot(dir: &Path, stem: &str, png: &[u8]) -> io::Result<PathBuf
     unreachable!("ran out of file name suffixes")
 }
 
+/// `<Videos>/Screencasts`, or `<home>/Screencasts` if there's no Videos folder.
+pub fn screencasts_dir(videos: Option<&Path>, home: &Path) -> PathBuf {
+    videos.unwrap_or(home).join("Screencasts")
+}
+
+/// `Screencast from YYYY-MM-DD HH-MM-SS`, matching GNOME's naming.
+pub fn screencast_stem(t: &glib::DateTime) -> String {
+    let stamp = t.format("%Y-%m-%d %H-%M-%S").map(|s| s.to_string()).unwrap_or_default();
+    format!("Screencast from {stamp}")
+}
+
+/// Picks the first `stem.mkv`/`stem.mp4`, `stem-1.…`, … where neither file
+/// exists, and creates the `.mkv` empty so no one else takes the name.
+pub fn reserve_pair(dir: &Path, stem: &str) -> io::Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(dir)?;
+    for i in 0u32.. {
+        let base = if i == 0 { stem.to_string() } else { format!("{stem}-{i}") };
+        let (mkv, mp4) = (dir.join(format!("{base}.mkv")), dir.join(format!("{base}.mp4")));
+        if mp4.exists() {
+            continue;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&mkv) {
+            Ok(_) => return Ok((mkv, mp4)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("ran out of file name suffixes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +120,34 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
         assert!(save_screenshot(t.path(), "S", b"x").is_err());
+    }
+
+    #[test]
+    fn screencast_stem_format() {
+        let t = glib::DateTime::from_local(2026, 11, 26, 14, 3, 22.0).unwrap();
+        assert_eq!(screencast_stem(&t), "Screencast from 2026-11-26 14-03-22");
+    }
+
+    #[test]
+    fn screencasts_dir_uses_videos_or_home() {
+        assert_eq!(screencasts_dir(Some(Path::new("/v")), Path::new("/h")), PathBuf::from("/v/Screencasts"));
+        assert_eq!(screencasts_dir(None, Path::new("/h")), PathBuf::from("/h/Screencasts"));
+    }
+
+    #[test]
+    fn reserve_pair_first_free() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("Screencasts");
+        let (mkv, mp4) = reserve_pair(&d, "S").unwrap();
+        assert_eq!((mkv.clone(), mp4), (d.join("S.mkv"), d.join("S.mp4")));
+        assert!(mkv.exists());
+    }
+
+    #[test]
+    fn reserve_pair_skips_taken_names() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("S.mp4"), b"x").unwrap();
+        std::fs::write(t.path().join("S-1.mkv"), b"x").unwrap();
+        assert_eq!(reserve_pair(t.path(), "S").unwrap(), (t.path().join("S-2.mkv"), t.path().join("S-2.mp4")));
     }
 }
