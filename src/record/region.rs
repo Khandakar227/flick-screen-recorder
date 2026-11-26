@@ -1,5 +1,6 @@
 //! Which part of the screen-share stream to record. H.264 needs even
-//! dimensions, so everything is floored to even and kept inside the stream.
+//! dimensions and Intel's encoder at least 32 px, so the crop is floored to
+//! even, grown to 32 px if smaller, and kept inside the stream.
 
 use crate::capture::target_px;
 use crate::geometry::{image_scale, Layout};
@@ -18,17 +19,29 @@ fn even(v: u32) -> u32 {
     v & !1
 }
 
-/// Floors to even, keeps at least 2×2, and fits inside a `sw`×`sh` stream.
-fn fit(x: u32, y: u32, w: u32, h: u32, sw: u32, sh: u32) -> Crop {
-    let (max_w, max_h) = (even(sw).max(2), even(sh).max(2));
-    let w = even(w).clamp(2, max_w);
-    let h = even(h).clamp(2, max_h);
-    Crop {
-        x: even(x).min(max_w - w),
-        y: even(y).min(max_h - h),
-        w,
-        h,
+/// Intel's H.264 encoder needs at least 32 px each way; smaller selections
+/// grow to this, centred on what was selected.
+pub const MIN_SIDE: u32 = 32;
+
+/// One axis: floor to even, grow to `MIN_SIDE` around the centre if smaller,
+/// and keep inside `0..max`.
+fn fit_axis(pos: u32, len: u32, max: u32) -> (u32, u32) {
+    let max = even(max).max(2);
+    let min = MIN_SIDE.min(max);
+    if even(len) < min {
+        let start = (pos + len / 2).saturating_sub(min / 2);
+        (even(start).min(max - min), min)
+    } else {
+        let len = even(len).min(max);
+        (even(pos).min(max - len), len)
     }
+}
+
+/// Floors to even, keeps at least `MIN_SIDE`×`MIN_SIDE`, and fits inside a `sw`×`sh` stream.
+fn fit(x: u32, y: u32, w: u32, h: u32, sw: u32, sh: u32) -> Crop {
+    let (x, w) = fit_axis(x, w, sw);
+    let (y, h) = fit_axis(y, h, sh);
+    Crop { x, y, w, h }
 }
 
 /// The crop for `target` in a `stream_w`×`stream_h` stream of `layout`.
@@ -100,14 +113,27 @@ mod tests {
     }
 
     #[test]
-    fn crop_tiny_region_is_at_least_2x2() {
+    fn crop_tiny_region_grows_to_32x32() {
         assert_eq!(
             crop_for(&region(10., 10., 0.5, 0.5), &one_1080p(), 1920, 1080),
             Crop {
-                x: 10,
-                y: 10,
-                w: 2,
-                h: 2
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32
+            }
+        );
+    }
+
+    #[test]
+    fn crop_small_region_grows_around_its_centre() {
+        assert_eq!(
+            crop_for(&region(500., 300., 10., 6.), &one_1080p(), 1920, 1080),
+            Crop {
+                x: 488,
+                y: 286,
+                w: 32,
+                h: 32
             }
         );
     }
@@ -117,10 +143,10 @@ mod tests {
         assert_eq!(
             crop_for(&region(1915., 1075., 5., 5.), &one_1080p(), 1920, 1080),
             Crop {
-                x: 1914,
-                y: 1074,
-                w: 4,
-                h: 4
+                x: 1888,
+                y: 1048,
+                w: 32,
+                h: 32
             }
         );
     }
