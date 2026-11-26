@@ -450,6 +450,7 @@ name = "flick"
 version = "0.1.0"
 dependencies = [
  "ashpd",
+ "gio",
  "gstreamer",
  "gstreamer-app",
  "gtk4",

@@ -19,7 +19,11 @@ pub fn notify_saved(app: &adw::Application, path: Option<&Path>) {
 }
 
 pub fn notify_error(app: &adw::Application, body: &str) {
-    let n = gio::Notification::new("Screenshot failed");
+    notify_problem(app, "Screenshot failed", body);
+}
+
+pub fn notify_problem(app: &adw::Application, title: &str, body: &str) {
+    let n = gio::Notification::new(title);
     n.set_body(Some(body));
     app.send_notification(Some(ID), &n);
 }

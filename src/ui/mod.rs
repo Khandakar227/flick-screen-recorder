@@ -1,4 +1,5 @@
 pub mod canvas;
+pub mod first_run;
 pub mod overlay;
 pub mod panel;
 

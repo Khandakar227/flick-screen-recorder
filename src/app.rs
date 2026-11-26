@@ -6,6 +6,7 @@ use crate::notify;
 use crate::output::screenshots_dir;
 use crate::portal;
 use crate::selection;
+use crate::shortcuts::{self, GioKeySettings, SCREENSHOT};
 use crate::timing;
 use crate::ui::{layout_from_display, CaptureTarget, Frozen, Overlay, UiCommand};
 use adw::prelude::*;
@@ -28,6 +29,8 @@ struct AppState {
     /// What the user chose when pressing capture.
     target: Option<CaptureTarget>,
     activation_token: Option<String>,
+    /// The welcome window is open.
+    first_run_open: bool,
 }
 
 type Shared = Rc<RefCell<AppState>>;
@@ -79,13 +82,18 @@ fn on_startup(app: &adw::Application, st: &Shared) {
 }
 
 fn handle_command_line(app: &adw::Application, cmd: &gio::ApplicationCommandLine, st: &Shared) -> i32 {
+    // Re-read settings each time so edits (or a deleted file) apply at once.
+    st.borrow_mut().config = config::load(&config::config_path());
     let opts = cmd.options_dict();
     if opts.contains("quit") {
         app.quit();
     } else if opts.contains("background") {
         // Nothing to do: the primary instance is now running.
     } else if opts.contains("restore-shortcuts") {
-        eprintln!("flick: restore requested");
+        restore_shortcuts(cmd, st);
+    } else if !st.borrow().config.first_run_done {
+        // `--screenshot` or plain `flick` before the welcome window was answered.
+        show_first_run(app, st);
     } else {
         // `--screenshot`, or no option at all.
         if let Some(t0) = cmd.getenv("FLICK_T0").and_then(|v| v.as_str().parse().ok()) {
@@ -97,6 +105,47 @@ fn handle_command_line(app: &adw::Application, cmd: &gio::ApplicationCommandLine
         dispatch(app, st, Event::ScreenshotRequested);
     }
     0
+}
+
+fn show_first_run(app: &adw::Application, st: &Shared) {
+    if std::mem::replace(&mut st.borrow_mut().first_run_open, true) {
+        return;
+    }
+    let weak = Rc::downgrade(st);
+    let app_for_done = app.clone();
+    crate::ui::first_run::show(
+        app,
+        Rc::new(move |use_print| {
+            let Some(st) = weak.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            s.first_run_open = false;
+            if use_print {
+                let exe = std::env::current_exe().unwrap_or_default();
+                match shortcuts::install(&GioKeySettings, &exe, &[SCREENSHOT], s.config.shortcuts.as_ref()) {
+                    Ok(saved) => s.config.shortcuts = Some(saved),
+                    Err(e) => notify::notify_problem(&app_for_done, "Couldn't set up Print", &e.to_string()),
+                }
+            }
+            s.config.first_run_done = true;
+            if let Err(e) = config::save(&config::config_path(), &s.config) {
+                eprintln!("flick: can't save settings: {e}");
+            }
+        }),
+    );
+}
+
+fn restore_shortcuts(cmd: &gio::ApplicationCommandLine, st: &Shared) {
+    let mut s = st.borrow_mut();
+    match s.config.shortcuts.take() {
+        Some(saved) => {
+            shortcuts::restore(&GioKeySettings, &saved, &[SCREENSHOT]);
+            if let Err(e) = config::save(&config::config_path(), &s.config) {
+                cmd.printerr_literal(&format!("flick: can't save settings: {e}\n"));
+            }
+            cmd.print_literal("Restored GNOME's Print key.\n");
+        }
+        None => cmd.print_literal("Nothing to restore.\n"),
+    }
 }
 
 /// Feeds one event to the controller and carries out the resulting effects.
