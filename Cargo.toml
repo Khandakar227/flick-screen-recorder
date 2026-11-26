@@ -2,6 +2,8 @@
 name = "flick"
 version = "0.1.0"
 edition = "2021"
+description = "Screenshots and screen recordings for GNOME, with mic and desktop sound"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }

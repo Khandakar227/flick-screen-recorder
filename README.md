@@ -1,0 +1,209 @@
+<p align="center">
+  <img src="data/icons/io.github.flick.Flick.svg" width="128" height="128" alt="Flick logo: a selection being dragged out around a record button">
+</p>
+
+<h1 align="center">Flick</h1>
+
+<p align="center">
+  Screenshots and screen recordings for GNOME, started from the Print key.<br>
+  It works like Ubuntu's built-in screenshot tool, and also records your microphone and desktop sound.<br>
+  Written in Rust, and light enough to leave running all day.
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#using-flick">Using Flick</a> ·
+  <a href="#resource-usage">Resource usage</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
+
+---
+
+## Why I built this
+
+I record my screen a lot on Ubuntu, and none of the options I tried did the job.
+
+- **Ubuntu's built-in recorder** feels great to use, but it can't record a microphone or desktop sound, and it can't do anything with the mouse, like highlighting clicks.
+- **OBS** can do everything, but it's heavy on a laptop, and it dropped one of my recordings halfway through.
+- **Kooha** records sound, but picking an area is painful. You can't select precisely, and the whole flow feels clumsy.
+
+So I wrote my own in Rust. It keeps the part GNOME gets right, the Print key and its screenshot UI, and adds the features I was missing.
+
+## What it does today
+
+**Screenshots**
+- Press <kbd>Print</kbd> and the screen freezes. Drag out a region or pick the whole screen, using the same panel and the same keys as GNOME's tool.
+- The screenshot is copied to the clipboard and saved as a PNG in `~/Pictures/Screenshots`. A notification opens it or shows it in Files, and you hear GNOME's shutter sound.
+- Your last selection is remembered, so capturing the same area again is just <kbd>Print</kbd>, <kbd>Enter</kbd>.
+
+**Screen recording**
+- Press <kbd>V</kbd> in the panel to switch to recording, then <kbd>Enter</kbd>. Record a region or the whole screen.
+- **Microphone and desktop sound,** separately or together, mixed into one track. Pick which microphone from the ▾ menu. Desktop sound follows your default output, so plugging in headphones mid-recording just works.
+- **Show Pointer** on or off.
+- Press <kbd>Print</kbd> again to stop, or use the stop button in GNOME's top-bar indicator. You get an MP4 (H.264 and AAC) in `~/Videos/Screencasts`.
+- **Hardware encoding** on Intel graphics through VA-API, at a constant 30 fps. Without it, Flick falls back to x264.
+- **Crash-safe files:** Flick records into Matroska and turns it into an MP4 when you stop, which takes about a second and doesn't re-encode. If Flick crashes or is killed mid-recording, the `.mkv` stays playable.
+- **It doesn't lose your recording.** If a microphone is missing, Flick records without it and tells you. If you log out or the app is told to quit, the recording is finished first.
+
+**Everything in one small app.** Flick is a single process that waits in the background at about 0% CPU, so <kbd>Print</kbd> opens the panel in a fraction of a second.
+
+## Resource usage
+
+Measured on the laptop Flick is built for: a 12th-gen Intel Core i7-1255U with Iris Xe graphics and 16 GB of RAM, running Ubuntu 24.04 with GNOME 46 on Wayland. The screen is 1920×1080. These numbers come from a deliberately busy run: a 1080p test video was playing full screen, and a large C++ build was using six cores in the background.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/cpu-recording-dark.svg">
+  <img src="docs/images/cpu-recording-light.svg" alt="CPU used while recording the full screen at 1080p, 30 fps, with the mic on: Flick 12.3% of one core, GNOME Shell 5.6% extra, PipeWire 0.4% extra." width="720">
+</picture>
+
+Recording the full screen costs about **18% of one CPU core in total**. That's Flick's own work plus GNOME Shell and PipeWire handing it the frames. The heavy lifting (cropping, colour conversion and H.264 encoding) runs on the GPU. Second by second, Flick's share stays between 10% and 15% nine times out of ten.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg">
+  <img src="docs/images/memory-light.svg" alt="Flick's resident memory over a 13-minute session: 49 MB at a fresh start, about 183 MB after ten screenshots, about 252 MB while recording and 217 MB afterwards; 49 MB again after a restart." width="720">
+</picture>
+
+| | Measured |
+|---|---|
+| Idle in the background | 0% CPU, 49 MB resident (29 MB proportional) |
+| <kbd>Print</kbd> → frozen screen with the panel | 160–340 ms in everyday use, 410–570 ms during the busy run |
+| Capture → image on the clipboard | 11–33 ms |
+| Capture → PNG saved | 34–90 ms |
+| CPU while recording 1080p30 with the mic | 12.3% of one core for Flick (95th percentile 14.9%), plus 6% for GNOME Shell and PipeWire |
+| Memory while recording | about 250 MB resident |
+| Killed with `kill -9` after a minute of recording | the `.mkv` left behind decodes completely: 1,741 frames plus stereo AAC |
+
+**Still being worked on:** memory doesn't drop back to its fresh-start level after the first capture; it stays at about 180–220 MB. Recording also starts 0.75–1 s after <kbd>Enter</kbd>, where the goal is under 0.25 s. Both are being fixed now, and this section will be updated with new numbers. A side-by-side comparison with GNOME's built-in recorder is coming too.
+
+The raw measurements and how they were taken are in [`docs/spikes/`](docs/spikes/).
+
+## Install
+
+Flick is tested on **Ubuntu 24.04 with GNOME 46 on Wayland**. Hardware encoding is tested on Intel graphics. Other GPUs should fall back to software encoding, but that's untested. X11 sessions and other desktops aren't supported yet.
+
+**1. Install the build tools and libraries**
+
+```sh
+sudo apt install build-essential pkg-config \
+  libgtk-4-dev libadwaita-1-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav intel-media-va-driver
+```
+
+You also need Rust. If you don't have it, install it with [rustup](https://rustup.rs).
+
+**2. Build and install it for your user**
+
+```sh
+git clone https://github.com/<you>/flick.git
+cd flick
+./scripts/dev-install.sh
+```
+
+This builds a release binary and installs it to `~/.local/bin/flick`. It also adds Flick to your app grid and to autostart, so it's running in the background after you log in.
+
+**3. Start it once**
+
+Run `flick` or open it from the app grid. It asks **"Use Print for Flick?"** Choose *Use Print* and the Print key opens Flick instead of GNOME's tool. The first time you capture, GNOME asks which screen Flick may record. Flick remembers your answer, so you won't see that again.
+
+### Going back to GNOME's tool, or uninstalling
+
+```sh
+flick --restore-shortcuts   # Print opens GNOME's screenshot tool again
+flick --quit
+rm ~/.local/bin/flick \
+   ~/.local/share/applications/io.github.flick.Flick.desktop \
+   ~/.config/autostart/io.github.flick.Flick.desktop \
+   ~/.local/share/icons/hicolor/scalable/apps/io.github.flick.Flick.svg
+rm -r ~/.config/flick ~/.local/state/flick   # settings and remembered choices
+```
+
+## Using Flick
+
+Press <kbd>Print</kbd>, then:
+
+| Key | Action |
+|---|---|
+| <kbd>Enter</kbd>, <kbd>Space</kbd>, <kbd>Ctrl</kbd>+<kbd>C</kbd> | Take the screenshot, or start recording |
+| <kbd>S</kbd> / <kbd>C</kbd> | Select an area / capture the whole screen |
+| <kbd>V</kbd> | Switch between screenshot and recording |
+| <kbd>P</kbd> | Show the pointer in the recording |
+| <kbd>M</kbd> / <kbd>A</kbd> | Microphone on or off / desktop sound on or off |
+| Arrow keys | Move the selection by 1 px, or 10 px with <kbd>Shift</kbd>; in screen mode, pick a monitor |
+| <kbd>Esc</kbd> | Close |
+| <kbd>Print</kbd> while recording | Stop and save |
+
+Drag inside the selection to move it, and drag its corners to resize it. A small readout shows its size in pixels. The sound buttons appear in recording mode. Your choices for sound and pointer are remembered.
+
+**Command line**
+
+| Command | What it does |
+|---|---|
+| `flick --screenshot` | Open the capture panel (this is what Print runs) |
+| `flick --record` | Open the panel in recording mode, or stop a recording |
+| `flick --restore-shortcuts` | Give the Print key back to GNOME |
+| `flick --background` | Start Flick without opening anything |
+| `flick --quit` | Quit Flick, finishing a recording first |
+
+**Where files go:** screenshots go to `~/Pictures/Screenshots` and recordings to `~/Videos/Screencasts`. Both use GNOME's own naming, such as `Screenshot from 2026-11-26 21-01-34.png`. If your administrator turned off saving to disk (GNOME's lockdown setting), screenshots only go to the clipboard.
+
+## How it works
+
+Flick is one GTK 4 and libadwaita app. It sees the screen only through the standard ScreenCast portal, so it needs no special permissions. The Print key is an ordinary GNOME custom shortcut that Flick sets up, and gives back on request.
+
+**Screenshots.** Print runs `flick --screenshot`, which hands the request to the Flick that's already running. That instance grabs a single frame through the ScreenCast portal, reusing the permission GNOME granted the first time. It shows the frame frozen under the selection overlay, the same way GNOME's own tool does. GNOME 46 doesn't draw anything behind a fullscreen window, so a live, see-through overlay isn't possible. Capturing just crops that frame, so the result is pixel-exact and immediate.
+
+**Recordings.** When you press Enter, the overlay fades away and Flick opens a screen share. Frames arrive from PipeWire as GPU buffers and stay on the GPU all the way to the encoder:
+
+```mermaid
+flowchart LR
+    S["Screen share<br/>(PipeWire, DMA-BUF)"] --> C["Crop and convert<br/>(VA-API, on the GPU)"]
+    C --> R["Constant 30 fps"] --> E["H.264<br/>(Intel low-power encoder)"]
+    M["Microphone"] --> X["Mixer"]
+    D["Desktop sound"] --> X
+    X --> A["AAC, 160 kb/s"]
+    E --> K[("Recording.mkv")]
+    A --> K
+    K -- "Print to stop" --> P[("Recording.mp4<br/>no re-encode")]
+```
+
+When nothing on screen changes, GNOME sends no frames, so Flick repeats the last one to keep the video's timing true. Sound comes from PipeWire too: the microphone you picked, plus whatever your default output is playing.
+
+**One decision-maker.** All the flow logic (idle, grabbing, selecting, saving, starting, recording, stopping) lives in one small state machine with no UI code in it. Its tests run every sequence of up to five events, about 1.1 million of them, and check that Flick always gets back to idle, never stops a recording that isn't running, and frees its memory after each capture.
+
+The full design, including the decisions made along the way and why, is in [`PLAN.md`](PLAN.md). Measurements and experiments are in [`docs/spikes/`](docs/spikes/).
+
+## Roadmap
+
+- [x] **Phase 1:** a capture panel that feels like GNOME's, frozen screenshots, Print-key setup
+- [x] **Phase 2:** screen recording with hardware H.264, crash-safe files, stopping from GNOME's indicator
+- [x] **Phase 3:** microphone and desktop sound, choice of microphone, survives devices coming and going
+- [ ] **Phase 4: mouse effects.** A smooth cursor, zoom that follows your clicks, and click highlights, drawn live with a short look-ahead so the zoom starts before you click. This comes with a small GNOME Shell add-on, shipped inside Flick, that reports clicks and puts a timer and stop button in the top bar.
+- [ ] **Phase 5:** a settings window, window screenshots, a `.deb` package, recovering recordings after a crash, and testing with multiple monitors and fractional scaling
+
+## Development
+
+```sh
+cargo test                                   # unit and pipeline tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The tests need a running Wayland session, because one of them builds the real GTK panel. The recording tests use GStreamer's test sources, so they never capture your screen. Set `FLICK_TIMING=1` in Flick's environment to log how long each step takes, plus its memory use after each capture.
+
+```
+src/
+  app.rs           wiring: command line, portal calls, effects
+  controller.rs    the state machine
+  portal.rs        ScreenCast portal: one-frame grab, screen share for recording
+  record/          recording pipeline, sound, encoder choice, MKV → MP4
+  ui/              overlay, panel, selection canvas, welcome window
+  selection.rs     selection geometry, kept free of GTK
+  shortcuts.rs     taking over the Print key, and giving it back
+```
+
+## License
+
+Flick is free software, released under the [GNU General Public License v3.0 or later](LICENSE).
