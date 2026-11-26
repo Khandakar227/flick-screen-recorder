@@ -43,7 +43,10 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
         }
     };
     toml::from_str(&text).unwrap_or_else(|e| {
-        eprintln!("flick: {} is not valid ({e}); using defaults", path.display());
+        eprintln!(
+            "flick: {} is not valid ({e}); using defaults",
+            path.display()
+        );
         T::default()
     })
 }
@@ -79,7 +82,10 @@ mod tests {
     #[test]
     fn load_missing_returns_default() {
         let t = tempfile::tempdir().unwrap();
-        assert_eq!(load::<Config>(&t.path().join("none.toml")), Config::default());
+        assert_eq!(
+            load::<Config>(&t.path().join("none.toml")),
+            Config::default()
+        );
     }
 
     #[test]
@@ -95,7 +101,13 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("x/y/state.toml");
         let s = UiState {
-            last_selection: Some(SavedSelection { connector: "eDP-1".into(), x: 1., y: 2., w: 3., h: 4. }),
+            last_selection: Some(SavedSelection {
+                connector: "eDP-1".into(),
+                x: 1.,
+                y: 2.,
+                w: 3.,
+                h: 4.,
+            }),
             screencast_token: Some("token".into()),
         };
         save(&p, &s).unwrap();

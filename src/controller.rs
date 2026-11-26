@@ -97,28 +97,40 @@ mod tests {
     #[test]
     fn print_starts_grab() {
         let mut c = Controller::new();
-        assert_eq!(c.handle(Event::ScreenshotRequested), vec![Effect::StartGrab]);
+        assert_eq!(
+            c.handle(Event::ScreenshotRequested),
+            vec![Effect::StartGrab]
+        );
         assert_eq!(c.state(), State::Grabbing);
     }
 
     #[test]
     fn grab_ok_shows_overlay() {
         let mut c = grabbing();
-        assert_eq!(c.handle(Event::GrabFinished(Ok(()))), vec![Effect::ShowOverlay]);
+        assert_eq!(
+            c.handle(Event::GrabFinished(Ok(()))),
+            vec![Effect::ShowOverlay]
+        );
         assert_eq!(c.state(), State::Selecting);
     }
 
     #[test]
     fn grab_error_notifies() {
         let mut c = grabbing();
-        assert_eq!(c.handle(Event::GrabFinished(Err("denied".into()))), vec![Effect::NotifyError("denied".into())]);
+        assert_eq!(
+            c.handle(Event::GrabFinished(Err("denied".into()))),
+            vec![Effect::NotifyError("denied".into())]
+        );
         assert_eq!(c.state(), State::Idle);
     }
 
     #[test]
     fn capture_saves_before_hiding() {
         let mut c = selecting();
-        assert_eq!(c.handle(Event::Capture), vec![Effect::StartSave, Effect::HideOverlay]);
+        assert_eq!(
+            c.handle(Event::Capture),
+            vec![Effect::StartSave, Effect::HideOverlay]
+        );
         assert_eq!(c.state(), State::Saving);
     }
 
@@ -133,7 +145,10 @@ mod tests {
     fn save_ok_notifies() {
         let mut c = saving();
         let p = PathBuf::from("/p/Screenshots/S.png");
-        assert_eq!(c.handle(Event::SaveFinished(Ok(Some(p.clone())))), vec![Effect::NotifySaved(Some(p))]);
+        assert_eq!(
+            c.handle(Event::SaveFinished(Ok(Some(p.clone())))),
+            vec![Effect::NotifySaved(Some(p))]
+        );
         assert_eq!(c.state(), State::Idle);
     }
 

@@ -9,7 +9,14 @@ use gtk::{gdk, gio, glib};
 use std::path::PathBuf;
 
 /// The image pixels covered by `t`, for a grab of the whole layout (`bounds`).
-pub fn target_px(t: &CaptureTarget, layout: &Layout, bounds: &Rect, scale: f64, image_w: u32, image_h: u32) -> PxRect {
+pub fn target_px(
+    t: &CaptureTarget,
+    layout: &Layout,
+    bounds: &Rect,
+    scale: f64,
+    image_w: u32,
+    image_h: u32,
+) -> PxRect {
     let global = match t {
         CaptureTarget::Region { monitor, rect } => layout.local_to_global(*monitor, rect),
         CaptureTarget::Screen { monitor } => layout.monitors[*monitor].logical,
@@ -32,7 +39,12 @@ pub fn to_texture(img: &RgbaImage) -> gdk::Texture {
 /// overlay must still have focus), then saves it in the background. `dir` is
 /// `None` when GNOME's lockdown setting disables saving. `done` always runs
 /// later, on the main loop, never inside this call.
-pub fn store(frame: &RgbaImage, px: PxRect, dir: Option<PathBuf>, done: impl FnOnce(Result<Option<PathBuf>, String>) + 'static) {
+pub fn store(
+    frame: &RgbaImage,
+    px: PxRect,
+    dir: Option<PathBuf>,
+    done: impl FnOnce(Result<Option<PathBuf>, String>) + 'static,
+) {
     let cropped = crop(frame, px);
     if let Ok(img) = &cropped {
         if let Some(display) = gdk::Display::default() {
@@ -40,16 +52,21 @@ pub fn store(frame: &RgbaImage, px: PxRect, dir: Option<PathBuf>, done: impl FnO
         }
         crate::timing::mark("clipboard-set");
     }
-    let stem = glib::DateTime::now_local().map(|t| screenshot_stem(&t)).unwrap_or_else(|_| "Screenshot".into());
+    let stem = glib::DateTime::now_local()
+        .map(|t| screenshot_stem(&t))
+        .unwrap_or_else(|_| "Screenshot".into());
     glib::MainContext::default().spawn_local(async move {
         let img = match cropped {
             Ok(img) => img,
             Err(e) => return done(Err(e.to_string())),
         };
-        let Some(dir) = dir else { return done(Ok(None)) };
+        let Some(dir) = dir else {
+            return done(Ok(None));
+        };
         let result = gio::spawn_blocking(move || {
             let bytes = encode_png_fast(&img).map_err(|e| e.to_string())?;
-            save_screenshot(&dir, &stem, &bytes).map_err(|e| format!("Couldn't save the screenshot: {e}"))
+            save_screenshot(&dir, &stem, &bytes)
+                .map_err(|e| format!("Couldn't save the screenshot: {e}"))
         })
         .await
         .unwrap_or_else(|_| Err("Saving the screenshot failed unexpectedly.".into()));
@@ -70,22 +87,45 @@ mod tests {
     fn region_on_second_monitor_maps_to_image() {
         let l = crate::geometry::fixtures::two_side_by_side();
         let px = target_px(
-            &CaptureTarget::Region { monitor: 1, rect: Rect::new(100., 100., 200., 100.) },
+            &CaptureTarget::Region {
+                monitor: 1,
+                rect: Rect::new(100., 100., 200., 100.),
+            },
             &l,
             &l.bounds(),
             1.0,
             3200,
             1080,
         );
-        assert_eq!(px, PxRect { x: 2020, y: 100, w: 200, h: 100 });
+        assert_eq!(
+            px,
+            PxRect {
+                x: 2020,
+                y: 100,
+                w: 200,
+                h: 100
+            }
+        );
     }
 
     #[test]
     fn screen_target_is_whole_monitor() {
         let l = crate::geometry::fixtures::two_side_by_side();
         assert_eq!(
-            target_px(&CaptureTarget::Screen { monitor: 1 }, &l, &l.bounds(), 1.0, 3200, 1080),
-            PxRect { x: 1920, y: 0, w: 1280, h: 1024 }
+            target_px(
+                &CaptureTarget::Screen { monitor: 1 },
+                &l,
+                &l.bounds(),
+                1.0,
+                3200,
+                1080
+            ),
+            PxRect {
+                x: 1920,
+                y: 0,
+                w: 1280,
+                h: 1024
+            }
         );
     }
 }

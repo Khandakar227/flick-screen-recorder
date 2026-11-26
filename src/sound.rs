@@ -19,7 +19,11 @@ pub fn find_sound(data_dirs: &[PathBuf], theme: &str, names: &[&str]) -> Option<
         for name in names {
             for dir in data_dirs {
                 for ext in EXTENSIONS {
-                    let path = dir.join("sounds").join(t).join("stereo").join(format!("{name}.{ext}"));
+                    let path = dir
+                        .join("sounds")
+                        .join(t)
+                        .join("stereo")
+                        .join(format!("{name}.{ext}"));
                     if path.is_file() {
                         return Some(path);
                     }
@@ -53,12 +57,18 @@ pub fn play_capture_sound() {
         return;
     };
     let uri = gio::File::for_path(&path).uri();
-    let Ok(player) = gst::ElementFactory::make("playbin").property("uri", uri.as_str()).build() else {
+    let Ok(player) = gst::ElementFactory::make("playbin")
+        .property("uri", uri.as_str())
+        .build()
+    else {
         return;
     };
     let Some(bus) = player.bus() else { return };
     let watch = bus.add_watch_local(|_, msg| {
-        if matches!(msg.view(), gst::MessageView::Eos(_) | gst::MessageView::Error(_)) {
+        if matches!(
+            msg.view(),
+            gst::MessageView::Eos(_) | gst::MessageView::Error(_)
+        ) {
             // Release outside the watch's own dispatch.
             glib::idle_add_local_once(stop_player);
         }
@@ -99,7 +109,10 @@ mod tests {
         touch(t.path(), "sounds/freedesktop/stereo/screen-capture.oga");
         assert_eq!(
             find_sound(&[t.path().to_path_buf()], "Yaru", CAPTURE_SOUNDS),
-            Some(t.path().join("sounds/freedesktop/stereo/screen-capture.oga"))
+            Some(
+                t.path()
+                    .join("sounds/freedesktop/stereo/screen-capture.oga")
+            )
         );
     }
 
@@ -109,13 +122,19 @@ mod tests {
         touch(t.path(), "sounds/freedesktop/stereo/camera-shutter.ogg");
         assert_eq!(
             find_sound(&[t.path().to_path_buf()], "Yaru", CAPTURE_SOUNDS),
-            Some(t.path().join("sounds/freedesktop/stereo/camera-shutter.ogg"))
+            Some(
+                t.path()
+                    .join("sounds/freedesktop/stereo/camera-shutter.ogg")
+            )
         );
     }
 
     #[test]
     fn none_when_missing() {
         let t = tempfile::tempdir().unwrap();
-        assert_eq!(find_sound(&[t.path().to_path_buf()], "Yaru", CAPTURE_SOUNDS), None);
+        assert_eq!(
+            find_sound(&[t.path().to_path_buf()], "Yaru", CAPTURE_SOUNDS),
+            None
+        );
     }
 }

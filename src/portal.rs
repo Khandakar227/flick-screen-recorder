@@ -27,7 +27,11 @@ pub struct Grab {
 /// Copies `h` rows of `w` RGBA pixels out of a buffer whose rows are `stride` bytes.
 pub fn pack_rgba(w: u32, h: u32, stride: usize, data: &[u8]) -> Result<RgbaImage, String> {
     let row = w as usize * 4;
-    let needed = if h == 0 { 0 } else { stride * (h as usize - 1) + row };
+    let needed = if h == 0 {
+        0
+    } else {
+        stride * (h as usize - 1) + row
+    };
     if stride < row || data.len() < needed {
         return Err("GNOME sent an incomplete frame.".into());
     }
@@ -35,7 +39,11 @@ pub fn pack_rgba(w: u32, h: u32, stride: usize, data: &[u8]) -> Result<RgbaImage
     for y in 0..h as usize {
         out.extend_from_slice(&data[y * stride..y * stride + row]);
     }
-    Ok(RgbaImage { width: w, height: h, data: out })
+    Ok(RgbaImage {
+        width: w,
+        height: h,
+        data: out,
+    })
 }
 
 /// Grabs one frame of the remembered monitor. Without a valid `token`, GNOME
@@ -50,7 +58,11 @@ pub async fn grab_screen(token: Option<String>) -> Result<Grab, String> {
     result
 }
 
-async fn grab_from(proxy: &Screencast<'_>, session: &Session<'_, Screencast<'_>>, token: Option<String>) -> Result<Grab, String> {
+async fn grab_from(
+    proxy: &Screencast<'_>,
+    session: &Session<'_, Screencast<'_>>,
+    token: Option<String>,
+) -> Result<Grab, String> {
     proxy
         .select_sources(
             session,
@@ -68,8 +80,15 @@ async fn grab_from(proxy: &Screencast<'_>, session: &Session<'_, Screencast<'_>>
         .map_err(describe)?
         .response()
         .map_err(describe)?;
-    let stream = response.streams().first().cloned().ok_or("GNOME didn't share a screen.")?;
-    let fd = proxy.open_pipe_wire_remote(session).await.map_err(describe)?;
+    let stream = response
+        .streams()
+        .first()
+        .cloned()
+        .ok_or("GNOME didn't share a screen.")?;
+    let fd = proxy
+        .open_pipe_wire_remote(session)
+        .await
+        .map_err(describe)?;
     let node = stream.pipe_wire_node_id();
     let image = gio::spawn_blocking(move || first_frame(fd, node))
         .await
@@ -103,7 +122,9 @@ fn pull_frame(pipeline: &gst::Pipeline) -> Result<RgbaImage, String> {
         .by_name("sink")
         .and_downcast::<gst_app::AppSink>()
         .ok_or("Couldn't read the screen.")?;
-    pipeline.set_state(gst::State::Playing).map_err(|e| format!("Couldn't read the screen: {e}"))?;
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|e| format!("Couldn't read the screen: {e}"))?;
     let bus = pipeline.bus().ok_or("Couldn't read the screen.")?;
     let start = Instant::now();
     let sample = loop {
@@ -119,13 +140,21 @@ fn pull_frame(pipeline: &gst::Pipeline) -> Result<RgbaImage, String> {
             return Err("GNOME didn't send a frame of the screen.".into());
         }
     };
-    let caps = sample.caps().ok_or("GNOME sent a frame without a format.")?;
-    let s = caps.structure(0).ok_or("GNOME sent a frame without a format.")?;
+    let caps = sample
+        .caps()
+        .ok_or("GNOME sent a frame without a format.")?;
+    let s = caps
+        .structure(0)
+        .ok_or("GNOME sent a frame without a format.")?;
     let w = s.get::<i32>("width").map_err(|e| e.to_string())? as u32;
     let h = s.get::<i32>("height").map_err(|e| e.to_string())? as u32;
     let buffer = sample.buffer().ok_or("GNOME sent an empty frame.")?;
     let map = buffer.map_readable().map_err(|e| e.to_string())?;
-    let stride = if h > 0 && map.size() % h as usize == 0 { map.size() / h as usize } else { w as usize * 4 };
+    let stride = if h > 0 && map.size() % h as usize == 0 {
+        map.size() / h as usize
+    } else {
+        w as usize * 4
+    };
     pack_rgba(w, h, stride, map.as_slice())
 }
 
@@ -145,10 +174,15 @@ mod tests {
     #[test]
     fn pack_rgba_drops_row_padding() {
         // 2×2 image, rows padded to 12 bytes.
-        let data = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0];
+        let data = [
+            1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0,
+        ];
         let img = pack_rgba(2, 2, 12, &data).unwrap();
         assert_eq!((img.width, img.height), (2, 2));
-        assert_eq!(img.data, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(
+            img.data,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
     }
 
     #[test]

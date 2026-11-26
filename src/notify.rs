@@ -34,7 +34,9 @@ pub fn register_actions(app: &adw::Application) {
     open.connect_activate(|_, v| {
         if let Some(path) = v.and_then(|v| v.get::<String>()) {
             let uri = gio::File::for_path(&path).uri();
-            if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
+            if let Err(e) =
+                gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
+            {
                 eprintln!("flick: can't open {path}: {e}");
             }
         }

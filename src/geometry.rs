@@ -30,7 +30,12 @@ impl Rect {
 
     /// The rectangle spanned by two corner points, in either order.
     pub fn from_points(a: Point, b: Point) -> Self {
-        Self::new(a.x.min(b.x), a.y.min(b.y), (a.x - b.x).abs(), (a.y - b.y).abs())
+        Self::new(
+            a.x.min(b.x),
+            a.y.min(b.y),
+            (a.x - b.x).abs(),
+            (a.y - b.y).abs(),
+        )
     }
 
     pub fn contains(&self, p: Point) -> bool {
@@ -92,7 +97,8 @@ impl Layout {
         let Some(first) = it.next() else {
             return Rect::new(0., 0., 0., 0.);
         };
-        let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x + first.w, first.y + first.h);
+        let (mut x0, mut y0, mut x1, mut y1) =
+            (first.x, first.y, first.x + first.w, first.y + first.h);
         for r in it {
             x0 = x0.min(r.x);
             y0 = y0.min(r.y);
@@ -100,10 +106,6 @@ impl Layout {
             y1 = y1.max(r.y + r.h);
         }
         Rect::new(x0, y0, x1 - x0, y1 - y0)
-    }
-
-    pub fn monitor_at(&self, p: Point) -> Option<usize> {
-        self.monitors.iter().position(|m| m.logical.contains(p))
     }
 
     /// Converts a monitor-local logical rectangle into global logical coordinates.
@@ -159,8 +161,12 @@ pub fn image_scale(bounds: &Rect, image_w: u32, image_h: u32) -> Result<f64, Geo
 pub fn to_image_px(global: &Rect, bounds: &Rect, scale: f64, image_w: u32, image_h: u32) -> PxRect {
     let span = |start: f64, len: f64, origin: f64, max: u32| -> (u32, u32) {
         let max = f64::from(max);
-        let a = ((start - origin) * scale + EPS).floor().clamp(0.0, (max - 1.0).max(0.0));
-        let b = ((start + len - origin) * scale - EPS).ceil().clamp(0.0, max);
+        let a = ((start - origin) * scale + EPS)
+            .floor()
+            .clamp(0.0, (max - 1.0).max(0.0));
+        let b = ((start + len - origin) * scale - EPS)
+            .ceil()
+            .clamp(0.0, max);
         let len = (b - a).max(1.0);
         (a as u32, len as u32)
     };
@@ -186,8 +192,16 @@ pub(crate) mod fixtures {
     pub(crate) fn two_side_by_side() -> Layout {
         Layout {
             monitors: vec![
-                Monitor { connector: "A".into(), logical: Rect::new(0., 0., 1920., 1080.), scale: 1.0 },
-                Monitor { connector: "B".into(), logical: Rect::new(1920., 0., 1280., 1024.), scale: 1.0 },
+                Monitor {
+                    connector: "A".into(),
+                    logical: Rect::new(0., 0., 1920., 1080.),
+                    scale: 1.0,
+                },
+                Monitor {
+                    connector: "B".into(),
+                    logical: Rect::new(1920., 0., 1280., 1024.),
+                    scale: 1.0,
+                },
             ],
         }
     }
@@ -200,13 +214,19 @@ mod tests {
 
     #[test]
     fn from_points_normalizes() {
-        assert_eq!(Rect::from_points(Point::new(10., 20.), Point::new(4., 6.)), Rect::new(4., 6., 6., 14.));
+        assert_eq!(
+            Rect::from_points(Point::new(10., 20.), Point::new(4., 6.)),
+            Rect::new(4., 6., 6., 14.)
+        );
     }
 
     #[test]
     fn clamp_within_moves_inside() {
         let b = Rect::new(0., 0., 1920., 1080.);
-        assert_eq!(Rect::new(1900., 1070., 100., 50.).clamp_within(&b), Rect::new(1820., 1030., 100., 50.));
+        assert_eq!(
+            Rect::new(1900., 1070., 100., 50.).clamp_within(&b),
+            Rect::new(1820., 1030., 100., 50.)
+        );
     }
 
     #[test]
@@ -222,12 +242,18 @@ mod tests {
 
     #[test]
     fn image_scale_2x() {
-        assert_eq!(image_scale(&Rect::new(0., 0., 1280., 800.), 2560, 1600).unwrap(), 2.0);
+        assert_eq!(
+            image_scale(&Rect::new(0., 0., 1280., 800.), 2560, 1600).unwrap(),
+            2.0
+        );
     }
 
     #[test]
     fn image_scale_fractional_125() {
-        assert_eq!(image_scale(&Rect::new(0., 0., 1536., 864.), 1920, 1080).unwrap(), 1.25);
+        assert_eq!(
+            image_scale(&Rect::new(0., 0., 1536., 864.), 1920, 1080).unwrap(),
+            1.25
+        );
     }
 
     #[test]
@@ -239,14 +265,33 @@ mod tests {
     fn to_image_px_second_monitor() {
         let l = two_side_by_side();
         let g = l.local_to_global(1, &Rect::new(100., 100., 200., 100.));
-        assert_eq!(to_image_px(&g, &l.bounds(), 1.0, 3200, 1080), PxRect { x: 2020, y: 100, w: 200, h: 100 });
+        assert_eq!(
+            to_image_px(&g, &l.bounds(), 1.0, 3200, 1080),
+            PxRect {
+                x: 2020,
+                y: 100,
+                w: 200,
+                h: 100
+            }
+        );
     }
 
     #[test]
     fn to_image_px_rounds_outward() {
         assert_eq!(
-            to_image_px(&Rect::new(0.5, 0.5, 10.3, 10.3), &Rect::new(0., 0., 1536., 864.), 1.25, 1920, 1080),
-            PxRect { x: 0, y: 0, w: 14, h: 14 }
+            to_image_px(
+                &Rect::new(0.5, 0.5, 10.3, 10.3),
+                &Rect::new(0., 0., 1536., 864.),
+                1.25,
+                1920,
+                1080
+            ),
+            PxRect {
+                x: 0,
+                y: 0,
+                w: 14,
+                h: 14
+            }
         );
     }
 
@@ -254,19 +299,33 @@ mod tests {
     fn negative_origin_monitor_left_of_primary() {
         let l = Layout {
             monitors: vec![
-                Monitor { connector: "L".into(), logical: Rect::new(-1280., 0., 1280., 1024.), scale: 1.0 },
-                Monitor { connector: "P".into(), logical: Rect::new(0., 0., 1920., 1080.), scale: 1.0 },
+                Monitor {
+                    connector: "L".into(),
+                    logical: Rect::new(-1280., 0., 1280., 1024.),
+                    scale: 1.0,
+                },
+                Monitor {
+                    connector: "P".into(),
+                    logical: Rect::new(0., 0., 1920., 1080.),
+                    scale: 1.0,
+                },
             ],
         };
         let g = l.local_to_global(1, &Rect::new(0., 0., 10., 10.));
-        assert_eq!(to_image_px(&g, &l.bounds(), 1.0, 3200, 1080), PxRect { x: 1280, y: 0, w: 10, h: 10 });
+        assert_eq!(
+            to_image_px(&g, &l.bounds(), 1.0, 3200, 1080),
+            PxRect {
+                x: 1280,
+                y: 0,
+                w: 10,
+                h: 10
+            }
+        );
     }
 
     #[test]
-    fn monitor_at_and_neighbor() {
+    fn neighbor_picks_monitor_in_direction() {
         let l = two_side_by_side();
-        assert_eq!(l.monitor_at(Point::new(2000., 10.)), Some(1));
-        assert_eq!(l.monitor_at(Point::new(2000., 1050.)), None);
         assert_eq!(l.neighbor(0, Direction::Right), Some(1));
         assert_eq!(l.neighbor(0, Direction::Left), None);
     }

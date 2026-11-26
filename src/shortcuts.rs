@@ -65,7 +65,11 @@ impl GioKeySettings {
 
 impl KeySettings for GioKeySettings {
     fn get_strv(&self, schema: &str, path: Option<&str>, key: &str) -> Vec<String> {
-        Self::open(schema, path).strv(key).iter().map(|s| s.to_string()).collect()
+        Self::open(schema, path)
+            .strv(key)
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     }
 
     fn set_strv(&self, schema: &str, path: Option<&str>, key: &str, v: &[String]) {
@@ -93,22 +97,39 @@ pub enum ShortcutError {
 impl fmt::Display for ShortcutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ShortcutError::UnsafePath => write!(f, "Flick can't set up Print from this install location."),
+            ShortcutError::UnsafePath => {
+                write!(f, "Flick can't set up Print from this install location.")
+            }
         }
     }
 }
 
 /// The shell command GNOME runs for `spec`. If `exe` is gone, it instead gives
 /// every key in `all` back to GNOME and disables Flick's shortcuts.
-pub fn command_for(exe: &Path, spec: &ShortcutSpec, all: &[ShortcutSpec]) -> Result<String, ShortcutError> {
+pub fn command_for(
+    exe: &Path,
+    spec: &ShortcutSpec,
+    all: &[ShortcutSpec],
+) -> Result<String, ShortcutError> {
     let exe = exe.to_str().ok_or(ShortcutError::UnsafePath)?;
-    if exe.chars().any(|c| matches!(c, '\'' | '"' | '$' | '`' | '\\' | '\n')) {
+    if exe
+        .chars()
+        .any(|c| matches!(c, '\'' | '"' | '$' | '`' | '\\' | '\n'))
+    {
         return Err(ShortcutError::UnsafePath);
     }
-    let resets = all.iter().map(|s| format!("gsettings reset {SHELL_KEYS} {}", s.gnome_key));
-    let disables = all.iter().map(|s| format!("gsettings set {CUSTOM_SCHEMA}:{} binding \"\"", s.path()));
+    let resets = all
+        .iter()
+        .map(|s| format!("gsettings reset {SHELL_KEYS} {}", s.gnome_key));
+    let disables = all
+        .iter()
+        .map(|s| format!("gsettings set {CUSTOM_SCHEMA}:{} binding \"\"", s.path()));
     let fallback: Vec<String> = resets.chain(disables).collect();
-    Ok(format!("sh -c '[ -x \"{exe}\" ] && exec \"{exe}\" {}; {}'", spec.arg, fallback.join("; ")))
+    Ok(format!(
+        "sh -c '[ -x \"{exe}\" ] && exec \"{exe}\" {}; {}'",
+        spec.arg,
+        fallback.join("; ")
+    ))
 }
 
 /// Clears GNOME's bindings for `specs` and adds Flick's custom shortcuts.
@@ -120,7 +141,10 @@ pub fn install(
     previous: Option<&SavedShortcuts>,
 ) -> Result<SavedShortcuts, ShortcutError> {
     // Build every command first so a bad path changes nothing.
-    let commands = specs.iter().map(|sp| command_for(exe, sp, specs)).collect::<Result<Vec<_>, _>>()?;
+    let commands = specs
+        .iter()
+        .map(|sp| command_for(exe, sp, specs))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut saved = previous.cloned().unwrap_or_default();
     let mut list = s.get_strv(MEDIA_KEYS, None, CUSTOM_LIST);
     for (sp, command) in specs.iter().zip(commands) {
@@ -152,7 +176,11 @@ pub fn restore(s: &dyn KeySettings, saved: &SavedShortcuts, specs: &[ShortcutSpe
     }
     s.set_strv(MEDIA_KEYS, None, CUSTOM_LIST, &list);
     for sp in specs {
-        let original = saved.originals.get(sp.gnome_key).cloned().unwrap_or_else(|| vec![sp.binding.to_string()]);
+        let original = saved
+            .originals
+            .get(sp.gnome_key)
+            .cloned()
+            .unwrap_or_else(|| vec![sp.binding.to_string()]);
         s.set_strv(SHELL_KEYS, None, sp.gnome_key, &original);
     }
 }
@@ -178,30 +206,54 @@ mod tests {
 
     impl FakeKeySettings {
         fn string(&self, schema: &str, path: Option<&str>, k: &str) -> String {
-            self.strings.borrow().get(&key(schema, path, k)).cloned().unwrap_or_default()
+            self.strings
+                .borrow()
+                .get(&key(schema, path, k))
+                .cloned()
+                .unwrap_or_default()
         }
     }
 
     impl KeySettings for FakeKeySettings {
         fn get_strv(&self, schema: &str, path: Option<&str>, k: &str) -> Vec<String> {
-            self.strv.borrow().get(&key(schema, path, k)).cloned().unwrap_or_default()
+            self.strv
+                .borrow()
+                .get(&key(schema, path, k))
+                .cloned()
+                .unwrap_or_default()
         }
         fn set_strv(&self, schema: &str, path: Option<&str>, k: &str, v: &[String]) {
-            self.strv.borrow_mut().insert(key(schema, path, k), v.to_vec());
+            self.strv
+                .borrow_mut()
+                .insert(key(schema, path, k), v.to_vec());
         }
         fn set_string(&self, schema: &str, path: Option<&str>, k: &str, v: &str) {
-            self.strings.borrow_mut().insert(key(schema, path, k), v.to_string());
+            self.strings
+                .borrow_mut()
+                .insert(key(schema, path, k), v.to_string());
         }
     }
 
     const EXE: &str = "/home/u/.local/bin/flick";
-    const OURS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flick-screenshot/";
-    const THEIRS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/";
+    const OURS: &str =
+        "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flick-screenshot/";
+    const THEIRS: &str =
+        "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/";
 
     fn fake() -> FakeKeySettings {
         let s = FakeKeySettings::default();
-        s.set_strv(SHELL_KEYS, None, "show-screenshot-ui", &["Print".to_string()]);
-        s.set_strv(MEDIA_KEYS, None, "custom-keybindings", &[THEIRS.to_string()]);
+        s.set_strv(
+            SHELL_KEYS,
+            None,
+            "show-screenshot-ui",
+            &["Print".to_string()],
+        );
+        s.set_strv(
+            MEDIA_KEYS,
+            None,
+            "custom-keybindings",
+            &[THEIRS.to_string()],
+        );
         s
     }
 
@@ -209,11 +261,23 @@ mod tests {
     fn install_takes_over_print_and_saves_original() {
         let s = fake();
         let saved = install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
-        assert_eq!(s.get_strv(SHELL_KEYS, None, "show-screenshot-ui"), Vec::<String>::new());
-        assert_eq!(saved.originals["show-screenshot-ui"], vec!["Print".to_string()]);
-        assert_eq!(s.get_strv(MEDIA_KEYS, None, "custom-keybindings"), vec![THEIRS.to_string(), OURS.to_string()]);
+        assert_eq!(
+            s.get_strv(SHELL_KEYS, None, "show-screenshot-ui"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            saved.originals["show-screenshot-ui"],
+            vec!["Print".to_string()]
+        );
+        assert_eq!(
+            s.get_strv(MEDIA_KEYS, None, "custom-keybindings"),
+            vec![THEIRS.to_string(), OURS.to_string()]
+        );
         assert_eq!(s.string(CUSTOM_SCHEMA, Some(OURS), "binding"), "Print");
-        assert_eq!(s.string(CUSTOM_SCHEMA, Some(OURS), "name"), "Flick: Screenshot");
+        assert_eq!(
+            s.string(CUSTOM_SCHEMA, Some(OURS), "name"),
+            "Flick: Screenshot"
+        );
     }
 
     #[test]
@@ -221,8 +285,17 @@ mod tests {
         let s = fake();
         let first = install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
         let second = install(&s, Path::new(EXE), &[SCREENSHOT], Some(&first)).unwrap();
-        assert_eq!(second.originals["show-screenshot-ui"], vec!["Print".to_string()]);
-        assert_eq!(s.get_strv(MEDIA_KEYS, None, "custom-keybindings").iter().filter(|p| *p == OURS).count(), 1);
+        assert_eq!(
+            second.originals["show-screenshot-ui"],
+            vec!["Print".to_string()]
+        );
+        assert_eq!(
+            s.get_strv(MEDIA_KEYS, None, "custom-keybindings")
+                .iter()
+                .filter(|p| *p == OURS)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -230,8 +303,14 @@ mod tests {
         let s = fake();
         let saved = install(&s, Path::new(EXE), &[SCREENSHOT], None).unwrap();
         restore(&s, &saved, &[SCREENSHOT]);
-        assert_eq!(s.get_strv(SHELL_KEYS, None, "show-screenshot-ui"), vec!["Print".to_string()]);
-        assert_eq!(s.get_strv(MEDIA_KEYS, None, "custom-keybindings"), vec![THEIRS.to_string()]);
+        assert_eq!(
+            s.get_strv(SHELL_KEYS, None, "show-screenshot-ui"),
+            vec!["Print".to_string()]
+        );
+        assert_eq!(
+            s.get_strv(MEDIA_KEYS, None, "custom-keybindings"),
+            vec![THEIRS.to_string()]
+        );
         assert_eq!(s.string(CUSTOM_SCHEMA, Some(OURS), "binding"), "");
     }
 
@@ -245,16 +324,32 @@ mod tests {
 
     #[test]
     fn command_quotes_path_with_spaces() {
-        assert!(command_for(Path::new("/home/u/my apps/flick"), &SCREENSHOT, &[SCREENSHOT])
-            .unwrap()
-            .contains("[ -x \"/home/u/my apps/flick\" ] && exec \"/home/u/my apps/flick\" --screenshot;"));
+        assert!(command_for(
+            Path::new("/home/u/my apps/flick"),
+            &SCREENSHOT,
+            &[SCREENSHOT]
+        )
+        .unwrap()
+        .contains(
+            "[ -x \"/home/u/my apps/flick\" ] && exec \"/home/u/my apps/flick\" --screenshot;"
+        ));
     }
 
     #[test]
     fn command_rejects_shell_characters() {
-        for bad in ["/h/it's/flick", "/h/a\"b/flick", "/h/$x/flick", "/h/a`b/flick", "/h/a\\b/flick", "/h/a\nb/flick"] {
+        for bad in [
+            "/h/it's/flick",
+            "/h/a\"b/flick",
+            "/h/$x/flick",
+            "/h/a`b/flick",
+            "/h/a\\b/flick",
+            "/h/a\nb/flick",
+        ] {
             assert!(
-                matches!(command_for(Path::new(bad), &SCREENSHOT, &[SCREENSHOT]), Err(ShortcutError::UnsafePath)),
+                matches!(
+                    command_for(Path::new(bad), &SCREENSHOT, &[SCREENSHOT]),
+                    Err(ShortcutError::UnsafePath)
+                ),
                 "{bad}"
             );
         }

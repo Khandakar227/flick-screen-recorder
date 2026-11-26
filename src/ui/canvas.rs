@@ -37,7 +37,9 @@ mod imp {
 
     impl WidgetImpl for SelectionCanvas {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            let Some(state) = self.state.borrow().upgrade() else { return };
+            let Some(state) = self.state.borrow().upgrade() else {
+                return;
+            };
             let state = state.borrow();
             let widget = self.obj();
             draw(&widget, snapshot, &state, self.monitor.get());
@@ -71,26 +73,51 @@ fn grect(r: &Rect) -> graphene::Rect {
 }
 
 fn draw(widget: &SelectionCanvas, snapshot: &gtk::Snapshot, state: &OverlayState, monitor: usize) {
-    let full = Rect::new(0.0, 0.0, f64::from(widget.width()), f64::from(widget.height()));
+    let full = Rect::new(
+        0.0,
+        0.0,
+        f64::from(widget.width()),
+        f64::from(widget.height()),
+    );
     // The frozen frame covers the whole layout; place this monitor's part.
     let bounds = state.layout.bounds();
     let m = &state.layout.monitors[monitor].logical;
     let frame = Rect::new(bounds.x - m.x, bounds.y - m.y, bounds.w, bounds.h);
-    snapshot.append_scaled_texture(&state.frozen.texture, gsk::ScalingFilter::Nearest, &grect(&frame));
+    snapshot.append_scaled_texture(
+        &state.frozen.texture,
+        gsk::ScalingFilter::Nearest,
+        &grect(&frame),
+    );
     match state.source {
         Source::Screen if state.screen_monitor == monitor => {
-            snapshot.append_border(&gsk::RoundedRect::from_rect(grect(&full), 0.0), &[4.0; 4], &[WHITE; 4]);
+            snapshot.append_border(
+                &gsk::RoundedRect::from_rect(grect(&full), 0.0),
+                &[4.0; 4],
+                &[WHITE; 4],
+            );
         }
         Source::Selection if state.sel_monitor == monitor => {
             let r = state.model.rect();
             dim_around(snapshot, &full, &r);
-            snapshot.append_border(&gsk::RoundedRect::from_rect(grect(&r), 0.0), &[1.0; 4], &[WHITE; 4]);
-            for (cx, cy) in [(r.x, r.y), (r.x + r.w, r.y), (r.x, r.y + r.h), (r.x + r.w, r.y + r.h)] {
+            snapshot.append_border(
+                &gsk::RoundedRect::from_rect(grect(&r), 0.0),
+                &[1.0; 4],
+                &[WHITE; 4],
+            );
+            for (cx, cy) in [
+                (r.x, r.y),
+                (r.x + r.w, r.y),
+                (r.x, r.y + r.h),
+                (r.x + r.w, r.y + r.h),
+            ] {
                 handle(snapshot, cx as f32, cy as f32);
             }
             let m = &state.layout.monitors[monitor];
             let local = Rect::new(0.0, 0.0, m.logical.w, m.logical.h);
-            let (pw, ph) = ((m.logical.w * m.scale).ceil() as u32, (m.logical.h * m.scale).ceil() as u32);
+            let (pw, ph) = (
+                (m.logical.w * m.scale).ceil() as u32,
+                (m.logical.h * m.scale).ceil() as u32,
+            );
             let px = to_image_px(&r, &local, m.scale, pw, ph);
             readout(widget, snapshot, &full, &r, &format!("{} × {}", px.w, px.h));
         }
@@ -136,13 +163,23 @@ fn readout(widget: &SelectionCanvas, snapshot: &gtk::Snapshot, full: &Rect, r: &
     let bh = f64::from(th) + pad_y * 2.0;
     let x = (r.x + r.w - bw).clamp(0.0, (full.w - bw).max(0.0));
     let below = r.y + r.h + 8.0;
-    let y = if below + bh <= full.h { below } else { (r.y + r.h - bh - 8.0).max(0.0) };
-    let bg = gsk::RoundedRect::from_rect(graphene::Rect::new(x as f32, y as f32, bw as f32, bh as f32), 6.0);
+    let y = if below + bh <= full.h {
+        below
+    } else {
+        (r.y + r.h - bh - 8.0).max(0.0)
+    };
+    let bg = gsk::RoundedRect::from_rect(
+        graphene::Rect::new(x as f32, y as f32, bw as f32, bh as f32),
+        6.0,
+    );
     snapshot.push_rounded_clip(&bg);
     snapshot.append_color(&READOUT_BG, bg.bounds());
     snapshot.pop();
     snapshot.save();
-    snapshot.translate(&graphene::Point::new((x + pad_x) as f32, (y + pad_y) as f32));
+    snapshot.translate(&graphene::Point::new(
+        (x + pad_x) as f32,
+        (y + pad_y) as f32,
+    ));
     snapshot.append_layout(&layout, &WHITE);
     snapshot.restore();
 }

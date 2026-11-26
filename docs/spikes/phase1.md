@@ -69,3 +69,21 @@ The live overlay showed as solid black. Experiments, each grabbed through the po
 
 - **Freeze via the screen-share frame and keep the pill.** Print grabs one ScreenCast frame (~60 ms), then shows it frozen in an opaque fullscreen overlay. Full-screen shots and shots of the top bar's right side include GNOME's sharing pill.
 - The veil and the second grab are gone. The clipboard is set while the frozen overlay still has focus.
+
+## Phase 1 results (Task 15, 2026-11-26)
+
+| Check | Target | Result |
+|---|---|---|
+| `cargo fmt --check`, `cargo clippy --all-targets -D warnings` | clean | **Pass** (after removing dead code left by the grab switch) |
+| `cargo test` (+ ignored perf test) | all pass | **Pass**: 67 passed; 1080p fast encode test passes in release |
+| Hotkey → frozen overlay visible, warm | ≤ 200 ms | **Pass**: 112 ms (grab 61 ms) |
+| Hotkey → frozen overlay visible, first use after Flick starts | ≤ 200 ms | **Miss**: 277 ms (GTK's GL renderer and GStreamer plugins load on first use) |
+| Capture → clipboard set and file saved | ≤ 150 ms | **Not measured end-to-end** after the grab switch (logs from the user's checks were overwritten). The parts: crop + clipboard are in-memory; the 1080p fast PNG encode takes ~20–30 ms in release |
+| Idle CPU | 0% | **Pass**: 0.0% over 15 s; 0 wake-ups of the main thread in 10 s |
+| Idle memory before first use | ≤ 60 MB | **Pass**: 45 MB |
+| Idle memory after use | ≤ 60 MB | **Miss**: ~112 MB (163 MB while the overlay is open). The GL driver's allocations and freed buffers stay with the process |
+| Acceptance: Print opens Flick; flow feels like GNOME's | user check | **Pass** (user, Tasks 13–14) |
+
+**Raised with the user, not fixed in code:** the two misses.
+- Cold first open could be pre-warmed at startup (initialise GL and load GStreamer plugins), but that would raise idle memory.
+- Memory after use could be reduced by returning freed heap to the system (`malloc_trim`) after the overlay closes, or by drawing the overlay without the GL renderer.

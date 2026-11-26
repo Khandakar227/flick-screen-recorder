@@ -12,7 +12,10 @@ pub fn screenshots_dir(pictures: Option<&Path>, home: &Path) -> PathBuf {
 
 /// `Screenshot from YYYY-MM-DD HH-MM-SS`, the name GNOME's own tool uses.
 pub fn screenshot_stem(t: &glib::DateTime) -> String {
-    let stamp = t.format("%Y-%m-%d %H-%M-%S").map(|s| s.to_string()).unwrap_or_default();
+    let stamp = t
+        .format("%Y-%m-%d %H-%M-%S")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     format!("Screenshot from {stamp}")
 }
 
@@ -21,7 +24,11 @@ pub fn screenshot_stem(t: &glib::DateTime) -> String {
 pub fn save_screenshot(dir: &Path, stem: &str, png: &[u8]) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     for i in 0u32.. {
-        let name = if i == 0 { format!("{stem}.png") } else { format!("{stem}-{i}.png") };
+        let name = if i == 0 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}-{i}.png")
+        };
         let path = dir.join(name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
@@ -49,8 +56,14 @@ mod tests {
 
     #[test]
     fn dir_uses_pictures_or_home() {
-        assert_eq!(screenshots_dir(Some(Path::new("/p")), Path::new("/h")), PathBuf::from("/p/Screenshots"));
-        assert_eq!(screenshots_dir(None, Path::new("/h")), PathBuf::from("/h/Screenshots"));
+        assert_eq!(
+            screenshots_dir(Some(Path::new("/p")), Path::new("/h")),
+            PathBuf::from("/p/Screenshots")
+        );
+        assert_eq!(
+            screenshots_dir(None, Path::new("/h")),
+            PathBuf::from("/h/Screenshots")
+        );
     }
 
     #[test]

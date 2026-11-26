@@ -62,11 +62,11 @@ impl SelectionModel {
                 Rect::new(bounds.x + x0, bounds.y + y0, x1 - x0, y1 - y0)
             }
         };
-        Self { bounds, rect, drag: None }
-    }
-
-    pub fn bounds(&self) -> Rect {
-        self.bounds
+        Self {
+            bounds,
+            rect,
+            drag: None,
+        }
     }
 
     pub fn rect(&self) -> Rect {
@@ -109,7 +109,11 @@ impl SelectionModel {
     }
 
     fn start(&mut self, kind: DragKind, p: Point) {
-        self.drag = Some(Drag { kind, start: p, rect_at_start: self.rect });
+        self.drag = Some(Drag {
+            kind,
+            start: p,
+            rect_at_start: self.rect,
+        });
     }
 
     pub fn update_drag(&mut self, p: Point) {
@@ -150,7 +154,10 @@ impl SelectionModel {
 
 /// The monitor and rectangle of a saved selection, if that monitor still exists.
 pub fn restore(saved: &SavedSelection, layout: &Layout) -> Option<(usize, Rect)> {
-    let idx = layout.monitors.iter().position(|m| m.connector == saved.connector)?;
+    let idx = layout
+        .monitors
+        .iter()
+        .position(|m| m.connector == saved.connector)?;
     Some((idx, Rect::new(saved.x, saved.y, saved.w, saved.h)))
 }
 
@@ -255,7 +262,10 @@ mod tests {
 
     #[test]
     fn initial_outside_bounds_is_clamped() {
-        let m = SelectionModel::new(Rect::new(0., 0., 1920., 1080.), Some(Rect::new(1800., 1000., 400., 300.)));
+        let m = SelectionModel::new(
+            Rect::new(0., 0., 1920., 1080.),
+            Some(Rect::new(1800., 1000., 400., 300.)),
+        );
         assert_eq!(m.rect(), Rect::new(1520., 780., 400., 300.));
     }
 
@@ -271,9 +281,18 @@ mod tests {
     #[test]
     fn restore_ignores_unknown_monitor() {
         let layout = crate::geometry::fixtures::one_1080p();
-        let s = SavedSelection { connector: "HDMI-1".into(), x: 1., y: 2., w: 3., h: 4. };
+        let s = SavedSelection {
+            connector: "HDMI-1".into(),
+            x: 1.,
+            y: 2.,
+            w: 3.,
+            h: 4.,
+        };
         assert_eq!(restore(&s, &layout), None);
-        let s2 = SavedSelection { connector: "eDP-1".into(), ..s };
+        let s2 = SavedSelection {
+            connector: "eDP-1".into(),
+            ..s
+        };
         assert_eq!(restore(&s2, &layout), Some((0, Rect::new(1., 2., 3., 4.))));
     }
 }

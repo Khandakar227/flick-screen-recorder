@@ -38,11 +38,17 @@ type Shared = Rc<RefCell<AppState>>;
 pub fn run() -> glib::ExitCode {
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::SEND_ENVIRONMENT)
+        .flags(
+            gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::SEND_ENVIRONMENT,
+        )
         .build();
 
     add_flag(&app, "screenshot", "Open the screenshot overlay");
-    add_flag(&app, "restore-shortcuts", "Give the Print key back to GNOME");
+    add_flag(
+        &app,
+        "restore-shortcuts",
+        "Give the Print key back to GNOME",
+    );
     add_flag(&app, "background", "Start Flick in the background");
     add_flag(&app, "quit", "Quit the running Flick");
 
@@ -77,11 +83,19 @@ fn on_startup(app: &adw::Application, st: &Shared) {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(include_str!("ui/style.css"));
     if let Some(display) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
     }
 }
 
-fn handle_command_line(app: &adw::Application, cmd: &gio::ApplicationCommandLine, st: &Shared) -> i32 {
+fn handle_command_line(
+    app: &adw::Application,
+    cmd: &gio::ApplicationCommandLine,
+    st: &Shared,
+) -> i32 {
     // Re-read settings each time so edits (or a deleted file) apply at once.
     st.borrow_mut().config = config::load(&config::config_path());
     let opts = cmd.options_dict();
@@ -100,7 +114,9 @@ fn handle_command_line(app: &adw::Application, cmd: &gio::ApplicationCommandLine
             timing::set_t0(t0);
         }
         timing::mark("request-received");
-        let token = cmd.getenv("XDG_ACTIVATION_TOKEN").or_else(|| cmd.getenv("DESKTOP_STARTUP_ID"));
+        let token = cmd
+            .getenv("XDG_ACTIVATION_TOKEN")
+            .or_else(|| cmd.getenv("DESKTOP_STARTUP_ID"));
         st.borrow_mut().activation_token = token.map(|t| t.to_string());
         dispatch(app, st, Event::ScreenshotRequested);
     }
@@ -121,9 +137,18 @@ fn show_first_run(app: &adw::Application, st: &Shared) {
             s.first_run_open = false;
             if use_print {
                 let exe = std::env::current_exe().unwrap_or_default();
-                match shortcuts::install(&GioKeySettings, &exe, &[SCREENSHOT], s.config.shortcuts.as_ref()) {
+                match shortcuts::install(
+                    &GioKeySettings,
+                    &exe,
+                    &[SCREENSHOT],
+                    s.config.shortcuts.as_ref(),
+                ) {
                     Ok(saved) => s.config.shortcuts = Some(saved),
-                    Err(e) => notify::notify_problem(&app_for_done, "Couldn't set up Print", &e.to_string()),
+                    Err(e) => notify::notify_problem(
+                        &app_for_done,
+                        "Couldn't set up Print",
+                        &e.to_string(),
+                    ),
                 }
             }
             s.config.first_run_done = true;
@@ -213,7 +238,9 @@ fn frozen_layout(origin: Option<(i32, i32)>, image_w: u32, image_h: u32) -> Opti
         })
         .or(all.monitors.first())?
         .clone();
-    let layout = Layout { monitors: vec![monitor] };
+    let layout = Layout {
+        monitors: vec![monitor],
+    };
     image_scale(&layout.bounds(), image_w, image_h).ok()?;
     Some(layout)
 }
@@ -224,9 +251,14 @@ fn show_overlay(app: &adw::Application, st: &Shared) {
         let token = s.activation_token.take();
         (s.frozen.clone(), s.layout.clone(), token)
     };
-    let (Some(frozen), Some(layout)) = (frozen, layout) else { return };
+    let (Some(frozen), Some(layout)) = (frozen, layout) else {
+        return;
+    };
     let ui_state: UiState = config::load(&config::state_path());
-    let initial = ui_state.last_selection.as_ref().and_then(|s| selection::restore(s, &layout));
+    let initial = ui_state
+        .last_selection
+        .as_ref()
+        .and_then(|s| selection::restore(s, &layout));
 
     let weak = Rc::downgrade(st);
     let app_for_cmd = app.clone();

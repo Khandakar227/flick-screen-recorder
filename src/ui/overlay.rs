@@ -18,8 +18,13 @@ use std::rc::{Rc, Weak};
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptureTarget {
     /// `rect` is in the monitor's local logical coordinates.
-    Region { monitor: usize, rect: Rect },
-    Screen { monitor: usize },
+    Region {
+        monitor: usize,
+        rect: Rect,
+    },
+    Screen {
+        monitor: usize,
+    },
 }
 
 /// The frozen frame the overlay is drawn over; it covers the whole `Layout`.
@@ -61,8 +66,13 @@ impl OverlayState {
 
     fn target(&self) -> CaptureTarget {
         match self.source {
-            Source::Screen => CaptureTarget::Screen { monitor: self.screen_monitor },
-            _ => CaptureTarget::Region { monitor: self.sel_monitor, rect: self.model.rect() },
+            Source::Screen => CaptureTarget::Screen {
+                monitor: self.screen_monitor,
+            },
+            _ => CaptureTarget::Region {
+                monitor: self.sel_monitor,
+                rect: self.model.rect(),
+            },
         }
     }
 
@@ -81,8 +91,16 @@ pub fn layout_from_display(d: &gdk::Display) -> Layout {
         .map(|(i, m)| {
             let g = m.geometry();
             Monitor {
-                connector: m.connector().map(|c| c.to_string()).unwrap_or_else(|| format!("monitor-{i}")),
-                logical: Rect::new(f64::from(g.x()), f64::from(g.y()), f64::from(g.width()), f64::from(g.height())),
+                connector: m
+                    .connector()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| format!("monitor-{i}")),
+                logical: Rect::new(
+                    f64::from(g.x()),
+                    f64::from(g.y()),
+                    f64::from(g.width()),
+                    f64::from(g.height()),
+                ),
                 scale: m.scale(),
             }
         })
@@ -108,7 +126,7 @@ impl Overlay {
     ) -> Overlay {
         let (sel_monitor, initial_rect) = match initial {
             Some((i, r)) if i < layout.monitors.len() => (i, Some(r)),
-            _ => (PANEL_MONITOR.min(layout.monitors.len().saturating_sub(1)), None),
+            _ => (PANEL_MONITOR, None),
         };
         let bounds = {
             let m = &layout.monitors[sel_monitor].logical;
@@ -129,9 +147,17 @@ impl Overlay {
         let display = gdk::Display::default().expect("a display");
         let gdk_monitors: Vec<gdk::Monitor> = {
             let list = display.monitors();
-            (0..list.n_items()).filter_map(|i| list.item(i).and_downcast::<gdk::Monitor>()).collect()
+            (0..list.n_items())
+                .filter_map(|i| list.item(i).and_downcast::<gdk::Monitor>())
+                .collect()
         };
-        let connectors: Vec<String> = state.borrow().layout.monitors.iter().map(|m| m.connector.clone()).collect();
+        let connectors: Vec<String> = state
+            .borrow()
+            .layout
+            .monitors
+            .iter()
+            .map(|m| m.connector.clone())
+            .collect();
         let mut windows = Vec::new();
         for (i, connector) in connectors.iter().enumerate() {
             let Some(gdk_monitor) = gdk_monitors
@@ -144,7 +170,11 @@ impl Overlay {
             let canvas = SelectionCanvas::new(&state, i);
             let stack = gtk::Overlay::new();
             stack.set_child(Some(&canvas));
-            let window = gtk::Window::builder().application(app).decorated(false).child(&stack).build();
+            let window = gtk::Window::builder()
+                .application(app)
+                .decorated(false)
+                .child(&stack)
+                .build();
             window.add_css_class("flick-overlay");
             attach_input(&state, &canvas, &window, &on_command);
             window.fullscreen_on_monitor(gdk_monitor);
@@ -152,7 +182,11 @@ impl Overlay {
             windows.push(window);
         }
 
-        let mut overlay = Overlay { state, windows, decorations: Vec::new() };
+        let mut overlay = Overlay {
+            state,
+            windows,
+            decorations: Vec::new(),
+        };
 
         let weak = overlay.state();
         let on_source: Rc<dyn Fn(Source)> = Rc::new(move |s| {
@@ -212,15 +246,17 @@ impl Overlay {
         Rc::downgrade(&self.state)
     }
 
-    pub fn current_target(&self) -> CaptureTarget {
-        self.state.borrow().target()
-    }
-
     pub fn saved_selection(&self) -> Option<SavedSelection> {
         let s = self.state.borrow();
         let m = s.layout.monitors.get(s.sel_monitor)?;
         let r = s.model.rect();
-        Some(SavedSelection { connector: m.connector.clone(), x: r.x, y: r.y, w: r.w, h: r.h })
+        Some(SavedSelection {
+            connector: m.connector.clone(),
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        })
     }
 
     pub fn close(self) {
@@ -290,7 +326,9 @@ fn attach_input(
     let st = Rc::downgrade(state);
     let follow = move |g: &gtk::GestureDrag, dx: f64, dy: f64, end: bool| {
         let Some(st) = st.upgrade() else { return };
-        let Some((x, y)) = g.start_point() else { return };
+        let Some((x, y)) = g.start_point() else {
+            return;
+        };
         let mut s = st.borrow_mut();
         if s.source != Source::Selection || s.sel_monitor != monitor {
             return;
@@ -330,9 +368,13 @@ fn attach_input(
     let st = Rc::downgrade(state);
     let cmd = on_command.clone();
     keys.connect_key_pressed(move |_, key, _, mods| {
-        let Some(st) = st.upgrade() else { return glib::Propagation::Proceed };
+        let Some(st) = st.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
         let source = st.borrow().source;
-        let Some(command) = map_key(key, mods, source) else { return glib::Propagation::Proceed };
+        let Some(command) = map_key(key, mods, source) else {
+            return glib::Propagation::Proceed;
+        };
         match command {
             Command::Capture => {
                 let target = st.borrow().target();

@@ -23,7 +23,11 @@ fn source_button(icon: &str, label: &str) -> gtk::ToggleButton {
 }
 
 impl Panel {
-    pub fn new(on_source: Rc<dyn Fn(Source)>, on_capture: Rc<dyn Fn()>, on_close: Rc<dyn Fn()>) -> Panel {
+    pub fn new(
+        on_source: Rc<dyn Fn(Source)>,
+        on_capture: Rc<dyn Fn()>,
+        on_close: Rc<dyn Fn()>,
+    ) -> Panel {
         let selection = source_button("selection-mode-symbolic", "Selection");
         let screen = source_button("video-display-symbolic", "Screen");
         let window = source_button("focus-windows-symbolic", "Window");
@@ -56,10 +60,15 @@ impl Panel {
         top.set_center_widget(Some(&sources));
         top.set_end_widget(Some(&close));
 
-        let photo = gtk::ToggleButton::builder().icon_name("camera-photo-symbolic").active(true).build();
+        let photo = gtk::ToggleButton::builder()
+            .icon_name("camera-photo-symbolic")
+            .active(true)
+            .build();
         photo.set_tooltip_text(Some("Screenshot"));
         photo.set_can_focus(false);
-        let video = gtk::ToggleButton::builder().icon_name("camera-video-symbolic").build();
+        let video = gtk::ToggleButton::builder()
+            .icon_name("camera-video-symbolic")
+            .build();
         video.set_group(Some(&photo));
         video.set_sensitive(false);
         video.set_tooltip_text(Some("Recording arrives in a later version"));
@@ -92,7 +101,11 @@ impl Panel {
         root.append(&top);
         root.append(&bottom);
 
-        Panel { root, selection, screen }
+        Panel {
+            root,
+            selection,
+            screen,
+        }
     }
 
     pub fn widget(&self) -> gtk::Widget {
