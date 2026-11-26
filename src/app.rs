@@ -402,6 +402,7 @@ async fn begin_recording(
         // Stopped during the start delay: don't open a screen share at all.
         return Ok(());
     }
+    timing::mark("record-begin");
     let (Some(stream), Some(layout), Some(target)) = (stream, layout, target) else {
         return Err("Nothing to record.".into());
     };
@@ -445,6 +446,7 @@ async fn begin_recording(
         }
     };
     remember_screen_token(share.token.clone());
+    timing::mark("share-started");
     if st.borrow().controller.state() != State::Starting {
         // Stopped (or timed out) while GNOME was still answering: undo quietly.
         share.close().await;
@@ -477,6 +479,7 @@ async fn begin_recording(
                 return Err(e);
             }
         };
+    timing::mark("recorder-started");
     let skip = skip_after_share_start(share_started.elapsed());
     if !skip.is_zero() {
         recorder.skip_initial(skip);

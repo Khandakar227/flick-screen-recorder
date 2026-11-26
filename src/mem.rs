@@ -20,5 +20,6 @@ pub fn release_soon() {
         unsafe {
             malloc_trim(0);
         }
+        crate::timing::memory("after-release");
     });
 }

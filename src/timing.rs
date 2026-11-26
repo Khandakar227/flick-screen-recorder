@@ -21,3 +21,32 @@ pub fn mark(label: &str) {
         eprintln!("timing: {label} {ms}");
     }
 }
+
+/// The resident memory in `/proc/self/status` text, in MB.
+fn rss_mb(status: &str) -> Option<u64> {
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024)
+}
+
+/// With `FLICK_TIMING=1`, prints `memory: <label> <MB resident>`.
+pub fn memory(label: &str) {
+    if std::env::var("FLICK_TIMING").as_deref() == Ok("1") {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        if let Some(mb) = rss_mb(&status) {
+            eprintln!("memory: {label} {mb}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_resident_memory() {
+        let status = "Name:\tflick\nVmPeak:\t 900000 kB\nVmRSS:\t  207452 kB\nRssAnon:\t 1 kB\n";
+        assert_eq!(rss_mb(status), Some(202));
+        assert_eq!(rss_mb("Name:\tflick\n"), None);
+    }
+}
