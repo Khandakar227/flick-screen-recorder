@@ -1,0 +1,86 @@
+/* The capture overlay is transparent: the live screen shows through. */
+window.flick-overlay {
+  background-color: transparent;
+  box-shadow: none;
+}
+
+/* The panel, recreated by eye from GNOME's screenshot UI. */
+.flick-panel {
+  background-color: rgba(36, 36, 36, 0.96);
+  color: white;
+  border-radius: 28px;
+  padding: 14px 18px 16px 18px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+}
+
+.flick-panel button {
+  color: white;
+  background-color: transparent;
+}
+
+.flick-panel button:hover {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+.flick-panel button:disabled {
+  color: rgba(255, 255, 255, 0.35);
+}
+
+.flick-source {
+  min-width: 76px;
+  padding: 8px 12px;
+  border-radius: 14px;
+}
+
+.flick-panel .flick-source:checked {
+  background-color: rgba(255, 255, 255, 0.2);
+}
+
+.flick-close {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 9999px;
+}
+
+.flick-mode {
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.1);
+  padding: 3px;
+}
+
+.flick-mode button {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 9999px;
+}
+
+.flick-panel .flick-mode button:checked {
+  background-color: rgba(255, 255, 255, 0.25);
+}
+
+.flick-panel .flick-capture {
+  min-width: 64px;
+  min-height: 64px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 4px solid white;
+  background-color: transparent;
+}
+
+.flick-capture-inner {
+  min-width: 48px;
+  min-height: 48px;
+  margin: 4px;
+  border-radius: 9999px;
+  background-color: white;
+}
+
+.flick-capture:hover .flick-capture-inner {
+  background-color: #dedede;
+}
+
+.flick-capture:active .flick-capture-inner {
+  background-color: #c4c4c4;
+}

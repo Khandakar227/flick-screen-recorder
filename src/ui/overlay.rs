@@ -1,0 +1,406 @@
+//! The capture overlay: one transparent fullscreen window per monitor over the
+//! live screen. It owns the selection and turns input into model updates or
+//! `UiCommand`s; the decisions themselves live in `SelectionModel` and `map_key`.
+
+use super::canvas::SelectionCanvas;
+use super::panel::Panel;
+use crate::geometry::{Layout, Monitor, Point, Rect};
+use crate::keys::{map_key, Command, Source};
+use crate::selection::{DragKind, Handle, SavedSelection, SelectionModel};
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureTarget {
+    /// `rect` is in the monitor's local logical coordinates.
+    Region { monitor: usize, rect: Rect },
+    Screen { monitor: usize },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiCommand {
+    Capture(CaptureTarget),
+    Cancel,
+}
+
+/// The monitor that carries the panel. Proper primary-monitor detection comes in Phase 5.
+const PANEL_MONITOR: usize = 0;
+
+pub(crate) struct OverlayState {
+    pub layout: Layout,
+    pub source: Source,
+    /// The monitor the selection is on.
+    pub sel_monitor: usize,
+    /// The monitor picked in Screen mode.
+    pub screen_monitor: usize,
+    pub model: SelectionModel,
+    /// Drawing nothing and ignoring input while the screen is grabbed.
+    pub veiled: bool,
+    /// Set by `Overlay::close` so window close requests are let through.
+    pub closing: bool,
+    pub canvases: Vec<SelectionCanvas>,
+    /// Called when the source changes, so the panel's toggles can follow.
+    pub on_source_changed: Option<Rc<dyn Fn(Source)>>,
+}
+
+impl OverlayState {
+    fn local_bounds(&self, monitor: usize) -> Rect {
+        let m = &self.layout.monitors[monitor].logical;
+        Rect::new(0.0, 0.0, m.w, m.h)
+    }
+
+    fn target(&self) -> CaptureTarget {
+        match self.source {
+            Source::Screen => CaptureTarget::Screen { monitor: self.screen_monitor },
+            _ => CaptureTarget::Region { monitor: self.sel_monitor, rect: self.model.rect() },
+        }
+    }
+
+    fn redraw(&self) {
+        for c in &self.canvases {
+            c.queue_draw();
+        }
+    }
+}
+
+pub fn layout_from_display(d: &gdk::Display) -> Layout {
+    let monitors = d.monitors();
+    let monitors = (0..monitors.n_items())
+        .filter_map(|i| monitors.item(i).and_downcast::<gdk::Monitor>())
+        .enumerate()
+        .map(|(i, m)| {
+            let g = m.geometry();
+            Monitor {
+                connector: m.connector().map(|c| c.to_string()).unwrap_or_else(|| format!("monitor-{i}")),
+                logical: Rect::new(f64::from(g.x()), f64::from(g.y()), f64::from(g.width()), f64::from(g.height())),
+                scale: m.scale(),
+            }
+        })
+        .collect();
+    Layout { monitors }
+}
+
+pub struct Overlay {
+    state: Rc<RefCell<OverlayState>>,
+    windows: Vec<gtk::Window>,
+    /// Widgets drawn on top of the canvases (the panel); hidden by `veil`.
+    decorations: Vec<gtk::Widget>,
+}
+
+impl Overlay {
+    pub fn show(
+        app: &adw::Application,
+        layout: Layout,
+        initial: Option<(usize, Rect)>,
+        activation_token: Option<String>,
+        on_command: Rc<dyn Fn(UiCommand)>,
+    ) -> Overlay {
+        let (sel_monitor, initial_rect) = match initial {
+            Some((i, r)) if i < layout.monitors.len() => (i, Some(r)),
+            _ => (PANEL_MONITOR.min(layout.monitors.len().saturating_sub(1)), None),
+        };
+        let bounds = {
+            let m = &layout.monitors[sel_monitor].logical;
+            Rect::new(0.0, 0.0, m.w, m.h)
+        };
+        let state = Rc::new(RefCell::new(OverlayState {
+            layout,
+            source: Source::Selection,
+            sel_monitor,
+            screen_monitor: sel_monitor,
+            model: SelectionModel::new(bounds, initial_rect),
+            veiled: false,
+            closing: false,
+            canvases: Vec::new(),
+            on_source_changed: None,
+        }));
+
+        let display = gdk::Display::default().expect("a display");
+        let gdk_monitors = display.monitors();
+        let count = state.borrow().layout.monitors.len();
+        let mut windows = Vec::new();
+        for i in 0..count {
+            let Some(gdk_monitor) = gdk_monitors.item(i as u32).and_downcast::<gdk::Monitor>() else {
+                continue;
+            };
+            let canvas = SelectionCanvas::new(&state, i);
+            let stack = gtk::Overlay::new();
+            stack.set_child(Some(&canvas));
+            let window = gtk::Window::builder().application(app).decorated(false).child(&stack).build();
+            window.add_css_class("flick-overlay");
+            attach_input(&state, &canvas, &window, &on_command);
+            window.fullscreen_on_monitor(&gdk_monitor);
+            state.borrow_mut().canvases.push(canvas);
+            windows.push(window);
+        }
+
+        let mut overlay = Overlay { state, windows, decorations: Vec::new() };
+
+        let weak = overlay.state();
+        let on_source: Rc<dyn Fn(Source)> = Rc::new(move |s| {
+            if let Some(st) = weak.upgrade() {
+                apply_source(&st, s);
+            }
+        });
+        let weak = overlay.state();
+        let cmd = on_command.clone();
+        let on_capture: Rc<dyn Fn()> = Rc::new(move || {
+            let Some(st) = weak.upgrade() else { return };
+            if st.borrow().veiled {
+                return;
+            }
+            let target = st.borrow().target();
+            cmd(UiCommand::Capture(target));
+        });
+        let cmd = on_command.clone();
+        let on_close: Rc<dyn Fn()> = Rc::new(move || cmd(UiCommand::Cancel));
+        let panel = Rc::new(Panel::new(on_source, on_capture, on_close));
+        overlay.add_decoration(&panel.widget());
+        overlay.set_on_source_changed(Rc::new(move |s| panel.set_source(s)));
+        // Present the panel window last so it ends up with keyboard focus.
+        for (i, w) in overlay.windows.iter().enumerate() {
+            if i != PANEL_MONITOR {
+                w.present();
+            }
+        }
+        if let Some(w) = overlay.panel_window() {
+            if let Some(token) = activation_token.as_deref() {
+                w.set_startup_id(token);
+            }
+            w.present();
+        }
+        overlay
+    }
+
+    /// The window on the panel's monitor (for timing hooks and the panel itself).
+    pub fn panel_window(&self) -> Option<&gtk::Window> {
+        self.windows.get(PANEL_MONITOR).or(self.windows.first())
+    }
+
+    /// The `gtk::Overlay` inside the panel window, where decorations go.
+    pub(crate) fn panel_stack(&self) -> Option<gtk::Overlay> {
+        self.panel_window()?.child().and_downcast::<gtk::Overlay>()
+    }
+
+    pub(crate) fn add_decoration(&mut self, widget: &impl IsA<gtk::Widget>) {
+        if let Some(stack) = self.panel_stack() {
+            stack.add_overlay(widget);
+            self.decorations.push(widget.clone().upcast());
+        }
+    }
+
+    pub(crate) fn set_on_source_changed(&self, f: Rc<dyn Fn(Source)>) {
+        self.state.borrow_mut().on_source_changed = Some(f);
+    }
+
+    pub(crate) fn state(&self) -> Weak<RefCell<OverlayState>> {
+        Rc::downgrade(&self.state)
+    }
+
+    pub fn current_target(&self) -> CaptureTarget {
+        self.state.borrow().target()
+    }
+
+    pub fn saved_selection(&self) -> Option<SavedSelection> {
+        let s = self.state.borrow();
+        let m = s.layout.monitors.get(s.sel_monitor)?;
+        let r = s.model.rect();
+        Some(SavedSelection { connector: m.connector.clone(), x: r.x, y: r.y, w: r.w, h: r.h })
+    }
+
+    /// Makes the overlay invisible while keeping it mapped and focused (GNOME
+    /// only accepts a clipboard change from a focused app), and calls
+    /// `on_veiled` once the clear frame has been painted twice.
+    pub fn veil(&self, on_veiled: Box<dyn FnOnce()>) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.veiled = true;
+            s.redraw();
+        }
+        for d in &self.decorations {
+            d.set_visible(false);
+        }
+        let callback = Rc::new(RefCell::new(Some(on_veiled)));
+        let Some((window, clock)) = self.panel_window().and_then(|w| Some((w.clone(), w.frame_clock()?))) else {
+            if let Some(cb) = callback.borrow_mut().take() {
+                cb();
+            }
+            return;
+        };
+        let paints = Rc::new(Cell::new(0u32));
+        clock.connect_after_paint(move |_| {
+            let n = paints.get() + 1;
+            paints.set(n);
+            if n == 1 {
+                // Make sure one more frame follows the first clear one.
+                window.queue_draw();
+                if let Some(child) = window.child() {
+                    child.queue_draw();
+                }
+            } else if let Some(cb) = callback.borrow_mut().take() {
+                cb();
+            }
+        });
+        if let Some(w) = self.panel_window() {
+            w.queue_draw();
+        }
+    }
+
+    pub fn close(self) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.closing = true;
+            s.on_source_changed = None;
+        }
+        for w in &self.windows {
+            w.close();
+        }
+        self.state.borrow_mut().canvases.clear();
+    }
+}
+
+/// Switches between Selection and Screen and lets the panel know.
+pub(crate) fn apply_source(state: &Rc<RefCell<OverlayState>>, source: Source) {
+    let notify = {
+        let mut s = state.borrow_mut();
+        if s.veiled || source == Source::Window || s.source == source {
+            return;
+        }
+        s.source = source;
+        s.redraw();
+        s.on_source_changed.clone()
+    };
+    if let Some(f) = notify {
+        f(source);
+    }
+}
+
+fn cursor_for(kind: DragKind) -> &'static str {
+    match kind {
+        DragKind::Create => "crosshair",
+        DragKind::Move => "move",
+        DragKind::Resize(Handle::TopLeft | Handle::BottomRight) => "nwse-resize",
+        DragKind::Resize(Handle::TopRight | Handle::BottomLeft) => "nesw-resize",
+    }
+}
+
+fn attach_input(
+    state: &Rc<RefCell<OverlayState>>,
+    canvas: &SelectionCanvas,
+    window: &gtk::Window,
+    on_command: &Rc<dyn Fn(UiCommand)>,
+) {
+    let monitor = canvas.monitor();
+
+    let drag = gtk::GestureDrag::new();
+    let st = Rc::downgrade(state);
+    drag.connect_drag_begin(move |_, x, y| {
+        let Some(st) = st.upgrade() else { return };
+        let mut s = st.borrow_mut();
+        if s.veiled {
+            return;
+        }
+        let p = Point::new(x, y);
+        match s.source {
+            Source::Screen => s.screen_monitor = monitor,
+            _ if s.sel_monitor != monitor => {
+                let bounds = s.local_bounds(monitor);
+                s.sel_monitor = monitor;
+                s.model = SelectionModel::new(bounds, None);
+                s.model.begin_create(p);
+            }
+            _ => s.model.begin_drag(p),
+        }
+        s.redraw();
+    });
+    let st = Rc::downgrade(state);
+    let follow = move |g: &gtk::GestureDrag, dx: f64, dy: f64, end: bool| {
+        let Some(st) = st.upgrade() else { return };
+        let Some((x, y)) = g.start_point() else { return };
+        let mut s = st.borrow_mut();
+        if s.veiled || s.source != Source::Selection || s.sel_monitor != monitor {
+            return;
+        }
+        let p = Point::new(x + dx, y + dy);
+        if end {
+            s.model.end_drag(p);
+        } else {
+            s.model.update_drag(p);
+        }
+        s.redraw();
+    };
+    let f = follow.clone();
+    drag.connect_drag_update(move |g, dx, dy| f(g, dx, dy, false));
+    drag.connect_drag_end(move |g, dx, dy| follow(g, dx, dy, true));
+    canvas.add_controller(drag);
+
+    let motion = gtk::EventControllerMotion::new();
+    let st = Rc::downgrade(state);
+    let c = canvas.clone();
+    motion.connect_motion(move |_, x, y| {
+        let Some(st) = st.upgrade() else { return };
+        let s = st.borrow();
+        let name = match s.source {
+            Source::Selection if s.sel_monitor == monitor && !s.model.is_dragging() => {
+                cursor_for(s.model.hit_test(Point::new(x, y)))
+            }
+            Source::Selection if s.model.is_dragging() => return,
+            Source::Selection => "crosshair",
+            _ => "default",
+        };
+        c.set_cursor_from_name(Some(name));
+    });
+    canvas.add_controller(motion);
+
+    let keys = gtk::EventControllerKey::new();
+    let st = Rc::downgrade(state);
+    let cmd = on_command.clone();
+    keys.connect_key_pressed(move |_, key, _, mods| {
+        let Some(st) = st.upgrade() else { return glib::Propagation::Proceed };
+        let (veiled, source) = {
+            let s = st.borrow();
+            (s.veiled, s.source)
+        };
+        if veiled {
+            return glib::Propagation::Stop;
+        }
+        let Some(command) = map_key(key, mods, source) else { return glib::Propagation::Proceed };
+        match command {
+            Command::Capture => {
+                let target = st.borrow().target();
+                cmd(UiCommand::Capture(target));
+            }
+            Command::Cancel => cmd(UiCommand::Cancel),
+            Command::SetSource(s) => apply_source(&st, s),
+            Command::Nudge { dx, dy } => {
+                let mut s = st.borrow_mut();
+                s.model.nudge(dx, dy);
+                s.redraw();
+            }
+            Command::PickMonitor(dir) => {
+                let mut s = st.borrow_mut();
+                if let Some(j) = s.layout.neighbor(s.screen_monitor, dir) {
+                    s.screen_monitor = j;
+                    s.redraw();
+                }
+            }
+        }
+        glib::Propagation::Stop
+    });
+    window.add_controller(keys);
+
+    // A close request from outside Flick (e.g. Alt+F4) cancels instead.
+    let st = Rc::downgrade(state);
+    let cmd = on_command.clone();
+    window.connect_close_request(move |_| {
+        let closing = st.upgrade().map(|s| s.borrow().closing).unwrap_or(true);
+        if closing {
+            glib::Propagation::Proceed
+        } else {
+            cmd(UiCommand::Cancel);
+            glib::Propagation::Stop
+        }
+    });
+}

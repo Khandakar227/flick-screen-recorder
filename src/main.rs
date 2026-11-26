@@ -9,6 +9,7 @@ mod output;
 mod portal;
 mod selection;
 mod shortcuts;
+mod ui;
 
 fn main() -> gtk::glib::ExitCode {
     app::run()
