@@ -158,7 +158,7 @@ src/app.rs               resolve the mic, pass the AudioPlan, remux with audio, 
 **Behaviour:**
 - **`show_overlay`:**
   - reads the remembered audio choice
-  - calls `audio::list_inputs()` in record mode only (it's a ~10 ms D-Bus round trip)
+  - calls `audio::list_inputs()` in record mode only (it queries PipeWire)
   - passes both to the overlay
 - **`UiCommand::Capture`:** saves the audio choice to `UiState`, and stores it for `begin_recording`.
 - **`begin_recording`:**
