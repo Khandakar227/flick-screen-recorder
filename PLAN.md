@@ -88,7 +88,8 @@ Flick should feel like GNOME's tool and record like a lean OBS.
 |---|---|
 | Ubuntu 24.04, GNOME 46, Wayland, single monitor `eDP-1` 1920×1080 @ 144 Hz, scale 1.0 | All capture goes through portals. Still design for multiple monitors and fractional scaling |
 | ScreenCast portal v5: restore tokens supported; cursor modes hidden, embedded and metadata all available | GNOME's picker appears only once. Use metadata mode to draw the cursor ourselves |
-| Screenshot portal v2 | Screenshots without a dialog after a one-time permission |
+| Screenshot portal v2: one-time permission dialog; then **~1 s per grab, with a flash and shutter sound**; leaves `~/Pictures/Screenshot*.png` behind (spike S4) | Grab only after you confirm, not when the overlay opens. Flick deletes the portal's file |
+| A fullscreen window opened from a custom shortcut is on top, covers the top bar and gets focus, in 43–64 ms; GNOME passes no activation token (spike S5) | The overlay approach works |
 | **No GlobalShortcuts portal** on GNOME 46 | Hotkeys are GNOME custom shortcuts that run `flick --screenshot` and `flick --record` |
 | `pipewiresrc` (PipeWire 1.0.5) passes no cursor metadata | Flick reads PipeWire itself with `pipewire-rs` |
 | GNOME's own recorder uses `pipewiresrc` with DMA-BUF caps, encoding with software `openh264enc` or `vp8enc` | A zero-copy capture path exists on this stack, and hardware encoding is a real gain over GNOME |
@@ -178,12 +179,15 @@ Pressing Print dims the screen and shows the panel at the bottom of the primary 
 
 ### 5.3 Screenshot flow
 
-1. Print opens Flick, which is already running. Flick asks the Screenshot portal for a full grab (no dialog after the first time) and shows it **frozen** under the overlay. Menus and tooltips stay captured, as in GNOME.
+1. Print opens Flick, which is already running. The overlay appears **instantly over the live screen**.
 2. Choose Selection, Screen or Window, then press Enter.
-3. Flick saves the PNG to `~/Pictures/Screenshots/Screenshot from YYYY-MM-DD HH-MM-SS.png`, copies the image to the clipboard, and shows a notification with a preview and **Show in Files**.
-4. In Screen mode, if the portal's PNG is exactly that monitor, Flick moves the file instead of re-encoding it.
+3. The overlay **veils**: it turns fully transparent but stays focused. Flick asks the Screenshot portal for a full grab; GNOME flashes and plays its shutter sound at this moment, like its own tool, and there's no dialog after the first time. Flick crops the grab and copies it to the clipboard while still focused, then the overlay closes.
+4. Flick saves the PNG to `~/Pictures/Screenshots/Screenshot from YYYY-MM-DD HH-MM-SS.png` and shows a notification with a preview and **Show in Files**.
+5. In Screen mode on a single monitor, Flick saves the portal's PNG as-is instead of re-encoding it. Flick always deletes the portal's own file, which GNOME leaves in `~/Pictures`.
 
-**Window mode (screenshots only):** the add-on gives Flick the outlines of visible windows in stacking order. Flick highlights the window under the pointer on the frozen image, and a click crops to it. It captures what's visible: a window covered by another is captured as you see it.
+**Why live, not frozen** (decided 2026-11-26 after spike S4): GNOME's portal takes about 1 s and flashes and clicks on every grab. Grabbing at open would delay the overlay by a second and flash before you've chosen anything. The cost: menus and tooltips that close when the overlay opens can't be captured.
+
+**Window mode (screenshots only):** the add-on gives Flick the outlines of visible windows in stacking order. Flick highlights the window under the pointer on the live overlay, and a click captures it. It captures what's visible: a window covered by another is captured as you see it.
 
 ### 5.4 Recording flow
 
@@ -327,7 +331,7 @@ desktop: pipewiresrc (stream.capture.sink=true) ─┴─▶ audiomixer → AAC 
 
 ### 6.5 Screenshot path
 
-- **Grab and save:** the Screenshot portal (non-interactive) returns a PNG. Flick turns it into a `GdkTexture` for the frozen overlay, crops it, saves a PNG with fast compression, and puts the image on the `GdkClipboard`.
+- **Grab and save:** after you confirm, the overlay veils (transparent, still focused) and the Screenshot portal (non-interactive) returns a PNG. Flick crops it, puts the crop on the `GdkClipboard` while still focused, closes the overlay, then saves a PNG with fast compression. GNOME lets a Wayland app set the clipboard only while it has keyboard focus.
 - **Never use a ScreenCast session for screenshots.** It's slower, and GNOME's sharing indicator would appear in the shot.
 - **Show Pointer:** whatever GNOME's portal does with the pointer (spike S4) decides how this toggle behaves in screenshot mode. If the portal can't help, the toggle is hidden in screenshot mode.
 
@@ -413,9 +417,8 @@ These are targets for this laptop, measured **system-wide**: report the change i
 | Metric | Target |
 |---|---|
 | Idle in the background | 0% CPU, no periodic wakeups, ≤ 60 MB memory |
-| Hotkey → panel visible (record mode) | ≤ 150 ms |
-| Hotkey → frozen screenshot visible | ≤ 300 ms |
-| Screenshot confirm → file saved + clipboard set | ≤ 150 ms |
+| Hotkey → overlay visible (both modes) | ≤ 150 ms (spike S5: 43–64 ms) |
+| Screenshot confirm → clipboard set + file saved | ≤ 1.5 s (GNOME's portal grab takes ~1 s of this, spike S4) |
 | Confirm → recording started | ≤ 100 ms (pre-warmed) |
 | Recording 1080p30, effects on, mic + desktop | Flick ≤ 15% of one core (baseline: 11% for GPU-resident encode) |
 | Memory while recording | ≤ 200 MB including the look-ahead |
@@ -466,7 +469,7 @@ Split into more crates only if a real boundary appears.
 
 **Phase 1: Capture UI and screenshots**
 - Background app with `--screenshot` forwarding; overlay windows (one per monitor); panel matching GNOME's; selection (handles, move, keys, remembered, size readout); Screen mode.
-- Frozen screenshot via the portal; save, clipboard and notification; first-run shortcut setup.
+- Live overlay; portal grab on confirm; save, clipboard and notification; first-run shortcut setup.
 - *Done when* Print on your laptop opens Flick, you can't tell it apart from GNOME's tool except for Flick's extras, and the screenshot targets in §7 are met.
 
 **Phase 2: Recording (video)**

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task by task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Pressing Print opens Flick's GNOME-style capture overlay over a frozen screenshot. You pick a region or a whole screen, and the result is saved to `~/Pictures/Screenshots` and copied to the clipboard, with a notification.
+**Goal:** Pressing Print opens Flick's GNOME-style capture overlay over the live screen; the screen is grabbed when you confirm. You pick a region or a whole screen, and the result is saved to `~/Pictures/Screenshots` and copied to the clipboard, with a notification.
 
 **Architecture:**
 - **One Rust binary, `flick`.** It's a GTK4 `GApplication` that stays running in the background with no window. `flick --screenshot`, the command the Print shortcut runs, forwards to the running instance.
@@ -42,8 +42,8 @@
   - ⚙ Settings isn't shown.
   - Window's tooltip: `Window screenshots need Flick's GNOME add-on`. Record's tooltip: `Recording arrives in a later version`.
 - **Performance (spec §7):**
-  - hotkey → frozen screenshot visible ≤ 300 ms
-  - capture → clipboard set and file saved ≤ 150 ms
+  - hotkey → overlay visible ≤ 150 ms
+  - capture → clipboard set and file saved ≤ 1.5 s (GNOME's portal grab is about 1 s of this)
   - idle: 0% CPU and ≤ 60 MB memory
 - **Every commit message ends with** `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
@@ -51,7 +51,7 @@
 
 Failure modes the spec implies but no ordinary test would hit, most likely first. Each one has a test in the task that owns the code.
 
-1. **Clipboard empty after the overlay closes.** On Wayland the clipboard can only be set while one of Flick's windows has keyboard focus. Expected: pasting into another app after the overlay is gone works. Covered by Task 8 (`capture_sets_clipboard_before_hiding`) and a manual paste check in Task 13.
+1. **Clipboard empty after the overlay closes.** On Wayland the clipboard can only be set while one of Flick's windows has keyboard focus. Expected: pasting into another app after the overlay is gone works. Covered by Task 8 (`grab_ok_saves_before_hiding`), the veil in Task 11, and a manual paste check in Task 13.
 2. **Screenshot pixels and selection coordinates disagree** (HiDPI or fractional scaling, monitors left of or above the primary). Expected: the saved image is exactly the selected area. Covered by Task 2 (`image_scale_*`, `to_image_px_*`, `negative_origin_*`).
 3. **The path to `flick` contains spaces or shell characters.** Expected: spaces work; quotes, `$`, backslash, backtick or newline are refused with an error, never a broken Print key. Covered by Task 7 (`command_quotes_path_with_spaces`, `command_rejects_shell_characters`).
 4. **Saving fails or collides** (folder missing, folder read-only, two screenshots in the same second). Expected: the folder is created, a `-1` suffix is added, and on failure the image is still on the clipboard and the error notification says why. Covered by Task 5 (`save_*`) and Task 8 (`save_error_notifies`).
@@ -80,7 +80,7 @@ src/
   notify.rs        saved/error notifications, open-file / show-in-files actions
   ui/mod.rs
   ui/overlay.rs    one fullscreen window per monitor; owns SelectionModel; input
-  ui/canvas.rs     SelectionCanvas widget: frozen image, dim, handles, size readout
+  ui/canvas.rs     SelectionCanvas widget: dim over the live screen, handles, size readout
   ui/panel.rs      the bottom panel
   ui/first_run.rs  welcome window
   ui/style.css
@@ -491,27 +491,27 @@ const THEIRS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybi
 - Produces:
   - `enum State { Idle, Grabbing, Selecting, Saving }`
   - `enum Event { ScreenshotRequested, GrabFinished(Result<(), String>), Capture, Cancel, SaveFinished(Result<Option<PathBuf>, String>) }`. `Ok(None)` means GNOME's lockdown setting disabled saving, so the image is on the clipboard only.
-  - `enum Effect { StartGrab, ShowOverlay, HideOverlay, StartSave, NotifySaved(Option<PathBuf>), NotifyError(String) }`
+  - `enum Effect { ShowOverlay, VeilOverlay, StartGrab, StartSave, HideOverlay, NotifySaved(Option<PathBuf>), NotifyError(String) }`
   - All three derive `Debug, Clone, PartialEq`.
   - `Controller::new() -> Self`, `state(&self) -> State`, `handle(&mut self, e: Event) -> Vec<Effect>`.
-- **Transitions.** Any pair not listed returns `vec![]` and leaves the state unchanged.
+- **Transitions** (live overlay, grab on confirm; see `docs/spikes/phase1.md`). Any pair not listed returns `vec![]` and leaves the state unchanged.
 
 | From | Event | To | Effects |
 |---|---|---|---|
-| Idle | ScreenshotRequested | Grabbing | `[StartGrab]` |
-| Grabbing | GrabFinished(Ok) | Selecting | `[ShowOverlay]` |
-| Grabbing | GrabFinished(Err(m)) | Idle | `[NotifyError(m)]` |
-| Selecting | Capture | Saving | `[StartSave, HideOverlay]` (the clipboard is set inside StartSave while the overlay still has focus) |
+| Idle | ScreenshotRequested | Selecting | `[ShowOverlay]` |
+| Selecting | Capture | Grabbing | `[VeilOverlay, StartGrab]` (StartGrab waits until the veiled frame is on screen) |
 | Selecting | Cancel | Idle | `[HideOverlay]` |
+| Grabbing | GrabFinished(Ok) | Saving | `[StartSave, HideOverlay]` (StartSave sets the clipboard while the veiled overlay still has focus) |
+| Grabbing | GrabFinished(Err(m)) | Idle | `[HideOverlay, NotifyError(m)]` |
 | Saving | SaveFinished(Ok(p)) | Idle | `[NotifySaved(p)]` |
 | Saving | SaveFinished(Err(m)) | Idle | `[NotifyError(m)]` |
 
 - [ ] **Step 1: Write the failing tests.** One test per row of the table:
-  - `print_starts_grab`
-  - `grab_ok_shows_overlay`
-  - `grab_error_notifies`
-  - `capture_sets_clipboard_before_hiding`, which asserts exactly `vec![Effect::StartSave, Effect::HideOverlay]`
+  - `print_opens_overlay`
+  - `capture_veils_then_grabs`, which asserts exactly `vec![Effect::VeilOverlay, Effect::StartGrab]`
   - `cancel_hides`
+  - `grab_ok_saves_before_hiding`, which asserts exactly `vec![Effect::StartSave, Effect::HideOverlay]`
+  - `grab_error_hides_and_notifies`
   - `save_ok_notifies`
   - `save_error_notifies`
 
@@ -519,9 +519,9 @@ const THEIRS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybi
 
 ```rust
 #[test] fn print_while_busy_is_ignored() {
-    let mut c = Controller::new(); c.handle(Event::ScreenshotRequested); assert_eq!(c.handle(Event::ScreenshotRequested), vec![]); assert_eq!(c.state(), State::Grabbing);
-    c.handle(Event::GrabFinished(Ok(()))); assert_eq!(c.handle(Event::ScreenshotRequested), vec![]); assert_eq!(c.state(), State::Selecting);
-    c.handle(Event::Capture); assert_eq!(c.handle(Event::ScreenshotRequested), vec![]); assert_eq!(c.state(), State::Saving); }
+    let mut c = Controller::new(); c.handle(Event::ScreenshotRequested); assert_eq!(c.handle(Event::ScreenshotRequested), vec![]); assert_eq!(c.state(), State::Selecting);
+    c.handle(Event::Capture); assert_eq!(c.handle(Event::ScreenshotRequested), vec![]); assert_eq!(c.state(), State::Grabbing);
+    c.handle(Event::GrabFinished(Ok(()))); assert_eq!(c.handle(Event::ScreenshotRequested), vec![]); assert_eq!(c.state(), State::Saving); }
 #[test] fn stray_events_are_ignored() { let mut c = Controller::new(); assert_eq!(c.handle(Event::Capture), vec![]); assert_eq!(c.handle(Event::Cancel), vec![]); assert_eq!(c.state(), State::Idle); }
 ```
 
@@ -615,25 +615,24 @@ const THEIRS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybi
 **Interfaces:**
 - Consumes:
   - `geometry::*`, `selection::{SelectionModel, DragKind, Handle, SavedSelection, restore}`, `keys::{map_key, Command, Source}`
-  - `image::RgbaImage`, `config::UiState`
-  - Task 1's S5 findings
+  - `config::UiState`
+  - Task 1's findings (`docs/spikes/phase1.md`): the overlay is **live** (transparent over the real screen), not frozen
 - Produces:
-  - `struct Frozen { image: Rc<RgbaImage>, png: glib::Bytes, texture: gdk::Texture, scale: f64, bounds: Rect }`. The texture is a `gdk::MemoryTexture` with format `R8g8b8a8`.
-  - `enum CaptureTarget { Region { monitor: usize, rect: Rect }, Screen { monitor: usize } }`. `rect` is monitor-local logical.
+  - `enum CaptureTarget { Region { monitor: usize, rect: Rect }, Screen { monitor: usize } }`. `rect` is monitor-local logical. Derives `Debug, Clone, PartialEq`.
   - `enum UiCommand { Capture(CaptureTarget), Cancel }`
   - `layout_from_display(d: &gdk::Display) -> Layout`: from `d.monitors()`, with `connector()`, `geometry()` and `scale()`.
-  - `Overlay::show(app: &adw::Application, frozen: Rc<Frozen>, layout: Layout, initial: Option<(usize, Rect)>, activation_token: Option<String>, on_command: Rc<dyn Fn(UiCommand)>) -> Overlay`
+  - `Overlay::show(app: &adw::Application, layout: Layout, initial: Option<(usize, Rect)>, activation_token: Option<String>, on_command: Rc<dyn Fn(UiCommand)>) -> Overlay`
   - `Overlay::current_target(&self) -> CaptureTarget`
   - `Overlay::saved_selection(&self) -> Option<SavedSelection>`
+  - `Overlay::veil(&self, on_veiled: Box<dyn FnOnce()>)`. Stops drawing everything (dim, border, handles, readout, panel) and ignores input, while the windows stay mapped and focused. It calls `on_veiled` after the panel window's frame clock has emitted **two** `after-paint` signals, so the compositor is showing the clear frame.
   - `Overlay::close(self)`
 - **Behaviour:**
-  - **Windows:** one undecorated `gtk::Window` per monitor, set with `fullscreen_on_monitor`. The panel monitor is the first monitor in GDK's list; proper primary-monitor detection comes in Phase 5. Before `present()`, call `set_startup_id(token)` on the panel monitor's window when a token is given.
-  - **`SelectionCanvas`,** a `gtk::Widget` subclass overriding `snapshot`, draws:
-    - its monitor's slice of `frozen.texture`, via `append_scaled_texture` with `gsk::ScalingFilter::Nearest`, over `bounds` translated by −monitor origin
+  - **Windows:** one undecorated `gtk::Window` per monitor, set with `fullscreen_on_monitor`, with CSS class `flick-overlay` and a `background: transparent` rule. The panel monitor is the first monitor in GDK's list; proper primary-monitor detection comes in Phase 5. Before `present()`, call `set_startup_id(token)` on the panel monitor's window when a token is given; S5 found GNOME passes none, but keep it.
+  - **`SelectionCanvas`,** a `gtk::Widget` subclass overriding `snapshot`, draws over the live screen:
     - black at 50% alpha outside the selection (four rects)
     - a 1 px white border on the selection
     - four white corner handles, circles of radius 8 px with a 1 px `rgba(0,0,0,0.4)` outline
-    - the size readout `W × H` in **image pixels** from `to_image_px`, white text on a `rgba(0,0,0,0.6)` rounded box, 8 px below the selection's bottom-right, or inside it if there's no room
+    - the size readout `W × H` in **physical pixels**: `to_image_px(&rect, &monitor_local_bounds, monitor.scale, ceil(w·scale), ceil(h·scale))`. White text on a `rgba(0,0,0,0.6)` rounded box, 8 px below the selection's bottom-right, or inside it if there's no room.
   - **Screen mode:** the selected monitor isn't dimmed and gets a 4 px white inset border; other monitors are dimmed.
   - **Input:**
     - `GestureDrag` drives the `SelectionModel`. A drag that starts on a monitor other than the selection's makes a fresh model for that monitor and calls `begin_create`.
@@ -643,11 +642,12 @@ const THEIRS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybi
   - **Default state:** opens in Selection mode, with `initial` restored if given, otherwise the model default on the panel monitor.
 
 - [ ] **Step 1: Implement the windows and canvas** to the Interfaces. Keep all decisions in `SelectionModel` and `map_key`; `canvas.rs` only draws and forwards events.
-- [ ] **Step 2: Check manually.** Wire a temporary `--screenshot` in `app.rs` to grab with `portal::grab_screen()`, build a `Frozen`, show the `Overlay`, and print each `UiCommand`. Run `dev-install.sh`, then press the temporary shortcut from Task 1, or run `flick --screenshot`. Expected:
-  - The frozen screen appears with the middle box selected.
+- [ ] **Step 2: Check manually.** Wire a temporary `--screenshot` in `app.rs` to show the `Overlay` and print each `UiCommand`; on `Capture`, call `veil` and print `veiled` from its callback, then close. Run `dev-install.sh`, then `flick --screenshot`. Expected:
+  - The live screen dims, with the middle box clear.
   - Dragging creates, moves and resizes the selection, and the cursor changes shape over handles and inside the box.
   - The readout shows `480 × 270` at first.
-  - Arrows nudge the selection, Esc prints `Cancel`, and Enter prints `Capture(Region { … })`.
+  - Arrows nudge the selection, and Esc prints `Cancel`.
+  - Enter prints `Capture(Region { … })`, the overlay vanishes from view, `veiled` prints, and the window closes.
 - [ ] **Step 3: Commit.** `git add src && git commit -m "feat: overlay windows with selection canvas"`
 
 ---
@@ -687,17 +687,28 @@ const THEIRS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybi
 **Interfaces:**
 - Consumes: `Controller`, `portal::grab_screen`, `Overlay`, `image::{crop, encode_png_fast}`, `output::*`, `notify::*`, `config::{load, save, UiState, state_path, config_path, Config}`, `geometry::{to_image_px, image_scale}`, `selection::restore`.
 - Produces:
-  - `capture::target_px(t: &CaptureTarget, layout: &Layout, frozen_bounds: &Rect, scale: f64, image_w: u32, image_h: u32) -> PxRect`. `Region` maps through `local_to_global` and `to_image_px`; `Screen` uses the whole monitor's logical rect.
-  - `capture::store(frozen: &Frozen, px: PxRect, dir: Option<PathBuf>, done: impl FnOnce(Result<Option<PathBuf>, String>) + 'static)`, in this order:
+  - `capture::target_px(t: &CaptureTarget, layout: &Layout, bounds: &Rect, scale: f64, image_w: u32, image_h: u32) -> PxRect`. `Region` maps through `local_to_global` and `to_image_px`; `Screen` uses the whole monitor's logical rect.
+  - `capture::store(grab: &portal::Grab, px: PxRect, dir: Option<PathBuf>, done: impl FnOnce(Result<Option<PathBuf>, String>) + 'static)`, in this order:
     1. crop
-    2. **set the clipboard synchronously** with `gdk::Display::default().clipboard().set_texture(...)`
+    2. **set the clipboard synchronously** with `gdk::Display::default().clipboard().set_texture(...)`, using a `gdk::MemoryTexture` (`R8g8b8a8`) of the crop; the veiled overlay still has focus at this point
     3. if GNOME's lockdown setting `disable-save-to-disk` is true, call `done(Ok(None))`
-    4. otherwise use `gio::spawn_blocking` to encode (or reuse `frozen.png` when `px` covers the whole image), call `output::save_screenshot` with `screenshot_stem(now)`, add the URI to `gtk::RecentManager::default()`, and call `done` on the main context
+    4. otherwise use `gio::spawn_blocking` to encode (or reuse `grab.png` when `px` covers the whole image), call `output::save_screenshot` with `screenshot_stem(now)`, add the URI to `gtk::RecentManager::default()`, and call `done` on the main context
   - `timing::mark(label: &str)`: when `FLICK_TIMING=1`, prints `timing: <label> <ms since FLICK_T0>`. `FLICK_T0` comes from the forwarded command line's environment, or from the process start for local runs.
-- **Wiring in `app.rs`:** one `Rc<RefCell<AppState>>` holds the `Controller`, the optional `Overlay`, the optional `Frozen`, the `Layout`, the `Config` and the activation token. Each effect is carried out like this:
-  - **`StartGrab`:** spawn `grab_screen()` on `glib::MainContext::default()`, which feeds back `GrabFinished`. Compute `scale` from `image_scale` against `layout_from_display`; a mismatch becomes a `GrabFinished(Err)` with the message `Screen layout changed; try again.`
+- **App flags:** `HANDLES_COMMAND_LINE | SEND_ENVIRONMENT`. Without `SEND_ENVIRONMENT`, `cmd.getenv("FLICK_T0")` sees nothing (spike S5).
+- **Wiring in `app.rs`:** one `Rc<RefCell<AppState>>` holds:
+  - the `Controller`
+  - the optional `Overlay`
+  - the `Layout` (snapshotted at `ShowOverlay`)
+  - the pending `CaptureTarget` (from `UiCommand::Capture`)
+  - the optional `portal::Grab`
+  - the `Config`
+  - the activation token
+
+  Each effect is carried out like this:
   - **`ShowOverlay`:** `Overlay::show(...)`, with `initial` from `selection::restore(load::<UiState>(state_path()))`. Mark `overlay-visible` on the first `after-paint`.
-  - **`StartSave`:** `capture::store(...)`, which feeds `SaveFinished`. Mark `clipboard-set` and `saved`.
+  - **`VeilOverlay`:** `overlay.veil(...)`. The callback is what lets `StartGrab` proceed.
+  - **`StartGrab`:** once the veil callback has fired, spawn `grab_screen()` on `glib::MainContext::default()`, which feeds back `GrabFinished`. Check `image_scale` against the snapshotted `Layout`; a mismatch becomes a `GrabFinished(Err)` with the message `Screen layout changed; try again.`
+  - **`StartSave`:** `capture::target_px` + `capture::store(...)`, which feeds `SaveFinished`. Mark `clipboard-set` and `saved`.
   - **`HideOverlay`:** save `UiState` with `overlay.saved_selection()`, then `overlay.close()`. This runs on both capture and cancel.
   - **`NotifySaved` / `NotifyError`:** call `notify_saved` / `notify_error`.
 - `main.rs` sets `FLICK_T0` to `glib::monotonic_time()` at the start of `main` if it isn't already set. The env var reaches the primary through the forwarded command line.
@@ -723,6 +734,8 @@ const THEIRS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybi
   5. Esc cancels, saves nothing, and the next open restores the last box.
   6. With `chmod 500 ~/Pictures/Screenshots`, the capture still lands on the clipboard and `Screenshot failed` explains why (restore the folder's permissions afterwards).
   7. Pressing the hotkey twice quickly opens one overlay.
+  8. The saved image shows no trace of the overlay: no dim, border, handles, readout or panel.
+  9. Record in `docs/spikes/phase1.md` whether the mouse pointer appears in the saved image (the open S4(c) question), and confirm that no `~/Pictures/Screenshot*.png` files from the portal are left behind.
 - [ ] **Step 6: Commit.** `git add src && git commit -m "feat: end-to-end screenshot capture, clipboard, save, notify"`
 
 ---
@@ -767,8 +780,8 @@ const THEIRS: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybi
 
 - [ ] **Step 1: Run the full checks.** Run: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo test --release -- --ignored`. Expected: no warnings, all tests pass.
 - [ ] **Step 2: Measure latency.** Run `dev-install.sh`, log out and in (so autostart runs Flick), then run `FLICK_TIMING=1 journalctl --user -f`. Autostarted stderr goes to the journal; if it doesn't show up, run `flick --quit; FLICK_TIMING=1 flick --background` in a terminal instead. Press Print 10 times, capturing a region each time. Expected:
-  - median `overlay-visible` ≤ 300 ms
-  - median `saved − capture-pressed` ≤ 150 ms, where `capture-pressed` is a mark added in `UiCommand::Capture` handling
+  - median `overlay-visible` ≤ 150 ms
+  - median `saved − capture-pressed` ≤ 1.5 s, where `capture-pressed` is a mark added in `UiCommand::Capture` handling
 - [ ] **Step 3: Measure idle.** After 5 minutes with no use, run `top -b -d 5 -n 3 -p "$(pgrep -x flick)" | tail -2` and `grep VmRSS /proc/$(pgrep -x flick)/status`. Expected: 0.0 %CPU, VmRSS ≤ 61440 kB, measured both before the first overlay and after several uses.
 - [ ] **Step 4: Run the acceptance check.** It passes when Print on this laptop opens Flick and the flow can't be told apart from GNOME's tool except for Flick's extras: remembered box, size readout, arrow nudge. Compare once more side by side.
 - [ ] **Step 5: Record and commit.** Write every number and pass/fail result into `docs/spikes/phase1.md`. **If any target is missed, record it and raise it with the user; don't weaken the target in code.** Run `git add docs && git commit -m "docs: phase 1 verification results"`.
