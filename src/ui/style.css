@@ -84,3 +84,23 @@ window.flick-overlay {
 .flick-capture:active .flick-capture-inner {
   background-color: #c4c4c4;
 }
+
+/* Record mode: a red record button, and the Show Pointer toggle. */
+.flick-panel .flick-capture.record .flick-capture-inner {
+  background-color: #e01b24;
+}
+
+.flick-panel .flick-capture.record:hover .flick-capture-inner {
+  background-color: #c01c28;
+}
+
+.flick-pointer {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 9999px;
+}
+
+.flick-panel .flick-pointer:checked {
+  background-color: rgba(255, 255, 255, 0.25);
+}

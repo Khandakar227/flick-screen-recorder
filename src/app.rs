@@ -1,6 +1,6 @@
 use crate::capture;
 use crate::config::{self, Config, UiState};
-use crate::controller::{Controller, Effect, Event};
+use crate::controller::{Controller, Effect, Event, Mode};
 use crate::geometry::{image_scale, Layout};
 use crate::notify;
 use crate::output::screenshots_dir;
@@ -29,6 +29,8 @@ struct AppState {
     /// What the user chose when pressing capture.
     target: Option<CaptureTarget>,
     activation_token: Option<String>,
+    /// Show Pointer as chosen for the recording being started.
+    record_pointer: bool,
     /// The welcome window is open.
     first_run_open: bool,
 }
@@ -191,7 +193,7 @@ fn dispatch(app: &adw::Application, st: &Shared, event: Event) {
 fn run_effect(app: &adw::Application, st: &Shared, effect: Effect) {
     match effect {
         Effect::StartGrab => start_grab(app, st),
-        Effect::ShowOverlay(_) => show_overlay(app, st),
+        Effect::ShowOverlay(mode) => show_overlay(app, st, mode),
         Effect::StartSave => start_save(app, st),
         Effect::HideOverlay => hide_overlay(st),
         Effect::NotifySaved(path) => notify::notify_saved(app, path.as_deref()),
@@ -243,6 +245,18 @@ fn start_grab(app: &adw::Application, st: &Shared) {
     });
 }
 
+/// Remembers Show Pointer for the next recording.
+fn remember_record_pointer(pointer: bool) {
+    let path = config::state_path();
+    let mut ui_state: UiState = config::load(&path);
+    if ui_state.record_pointer != Some(pointer) {
+        ui_state.record_pointer = Some(pointer);
+        if let Err(e) = config::save(&path, &ui_state) {
+            eprintln!("flick: can't remember Show Pointer: {e}");
+        }
+    }
+}
+
 /// Saves GNOME's new restore token (they're single-use) so the next screen
 /// share doesn't show the picker again.
 fn remember_screen_token(token: Option<String>) {
@@ -277,7 +291,7 @@ fn frozen_layout(origin: Option<(i32, i32)>, image_w: u32, image_h: u32) -> Opti
     Some(layout)
 }
 
-fn show_overlay(app: &adw::Application, st: &Shared) {
+fn show_overlay(app: &adw::Application, st: &Shared, mode: Mode) {
     let (frozen, layout, token) = {
         let mut s = st.borrow_mut();
         let token = s.activation_token.take();
@@ -291,26 +305,36 @@ fn show_overlay(app: &adw::Application, st: &Shared) {
         .last_selection
         .as_ref()
         .and_then(|s| selection::restore(s, &layout));
+    let pointer = ui_state.record_pointer.unwrap_or(true);
 
     let weak = Rc::downgrade(st);
     let app_for_cmd = app.clone();
     let on_command: Rc<dyn Fn(UiCommand)> = Rc::new(move |command| {
         let Some(st) = weak.upgrade() else { return };
         match command {
-            UiCommand::Capture(target) => {
+            UiCommand::Capture {
+                target,
+                mode,
+                pointer,
+            } => {
                 timing::mark("capture-pressed");
-                st.borrow_mut().target = Some(target);
-                dispatch(
-                    &app_for_cmd,
-                    &st,
-                    Event::Capture(crate::controller::Mode::Screenshot),
-                );
+                {
+                    let mut s = st.borrow_mut();
+                    s.target = Some(target);
+                    s.record_pointer = pointer;
+                }
+                if mode == Mode::Record {
+                    remember_record_pointer(pointer);
+                }
+                dispatch(&app_for_cmd, &st, Event::Capture(mode));
             }
             UiCommand::Cancel => dispatch(&app_for_cmd, &st, Event::Cancel),
         }
     });
 
-    let overlay = Overlay::show(app, frozen, layout, initial, token, on_command);
+    let overlay = Overlay::show(
+        app, frozen, layout, initial, token, mode, pointer, on_command,
+    );
     if let Some(clock) = overlay.panel_window().and_then(|w| w.frame_clock()) {
         let first = Cell::new(true);
         clock.connect_after_paint(move |_| {

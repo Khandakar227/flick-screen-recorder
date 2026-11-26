@@ -15,8 +15,15 @@ pub enum Command {
     Capture,
     Cancel,
     SetSource(Source),
-    Nudge { dx: f64, dy: f64 },
+    Nudge {
+        dx: f64,
+        dy: f64,
+    },
     PickMonitor(Direction),
+    /// Switch between screenshot and record mode.
+    ToggleMode,
+    /// Show or hide the pointer in the recording.
+    TogglePointer,
 }
 
 pub fn map_key(key: Key, mods: ModifierType, source: Source) -> Option<Command> {
@@ -40,6 +47,8 @@ pub fn map_key(key: Key, mods: ModifierType, source: Source) -> Option<Command> 
         Key::Escape => Some(Command::Cancel),
         Key::s | Key::S => Some(Command::SetSource(Source::Selection)),
         Key::c | Key::C => Some(Command::SetSource(Source::Screen)),
+        Key::v | Key::V => Some(Command::ToggleMode),
+        Key::p | Key::P => Some(Command::TogglePointer),
         Key::Left => arrow(Direction::Left, -1.0, 0.0),
         Key::Right => arrow(Direction::Right, 1.0, 0.0),
         Key::Up => arrow(Direction::Up, 0.0, -1.0),
@@ -132,9 +141,31 @@ mod tests {
     }
 
     #[test]
-    fn w_v_p_do_nothing_in_phase1() {
-        for k in [Key::w, Key::v, Key::p, Key::a] {
+    fn w_does_nothing() {
+        for k in [Key::w, Key::W, Key::a] {
             assert_eq!(map_key(k, NONE, Source::Selection), None, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn v_toggles_mode() {
+        for source in [Source::Selection, Source::Screen] {
+            assert_eq!(map_key(Key::v, NONE, source), Some(Command::ToggleMode));
+            assert_eq!(
+                map_key(Key::V, ModifierType::SHIFT_MASK, source),
+                Some(Command::ToggleMode)
+            );
+        }
+    }
+
+    #[test]
+    fn p_toggles_pointer() {
+        for source in [Source::Selection, Source::Screen] {
+            assert_eq!(map_key(Key::p, NONE, source), Some(Command::TogglePointer));
+            assert_eq!(
+                map_key(Key::P, ModifierType::SHIFT_MASK, source),
+                Some(Command::TogglePointer)
+            );
         }
     }
 }

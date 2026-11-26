@@ -6,6 +6,7 @@
 
 use super::canvas::SelectionCanvas;
 use super::panel::Panel;
+use crate::controller::Mode;
 use crate::geometry::{Layout, Monitor, Point, Rect};
 use crate::image::RgbaImage;
 use crate::keys::{map_key, Command, Source};
@@ -35,7 +36,12 @@ pub struct Frozen {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
-    Capture(CaptureTarget),
+    /// `pointer` only matters in record mode: GNOME draws the pointer when on.
+    Capture {
+        target: CaptureTarget,
+        mode: Mode,
+        pointer: bool,
+    },
     Cancel,
 }
 
@@ -76,8 +82,11 @@ pub(crate) struct OverlayState {
     /// One of the overlay windows has had keyboard focus.
     pub has_been_active: bool,
     pub canvases: Vec<SelectionCanvas>,
-    /// Called when the source changes, so the panel's toggles can follow.
-    pub on_source_changed: Option<Rc<dyn Fn(Source)>>,
+    pub mode: Mode,
+    /// Show Pointer, used in record mode.
+    pub pointer: bool,
+    /// The panel, so key presses can keep its toggles in step.
+    pub panel: Option<Rc<Panel>>,
 }
 
 impl OverlayState {
@@ -95,6 +104,14 @@ impl OverlayState {
                 monitor: self.sel_monitor,
                 rect: self.model.rect(),
             },
+        }
+    }
+
+    fn capture(&self) -> UiCommand {
+        UiCommand::Capture {
+            target: self.target(),
+            mode: self.mode,
+            pointer: self.pointer,
         }
     }
 
@@ -144,6 +161,8 @@ impl Overlay {
         layout: Layout,
         initial: Option<(usize, Rect)>,
         activation_token: Option<String>,
+        mode: Mode,
+        pointer: bool,
         on_command: Rc<dyn Fn(UiCommand)>,
     ) -> Overlay {
         let (sel_monitor, initial_rect) = match initial {
@@ -164,7 +183,9 @@ impl Overlay {
             closing: false,
             has_been_active: false,
             canvases: Vec::new(),
-            on_source_changed: None,
+            mode,
+            pointer,
+            panel: None,
         }));
 
         let display = gdk::Display::default().expect("a display");
@@ -221,14 +242,30 @@ impl Overlay {
         let cmd = on_command.clone();
         let on_capture: Rc<dyn Fn()> = Rc::new(move || {
             let Some(st) = weak.upgrade() else { return };
-            let target = st.borrow().target();
-            cmd(UiCommand::Capture(target));
+            let command = st.borrow().capture();
+            cmd(command);
         });
         let cmd = on_command.clone();
         let on_close: Rc<dyn Fn()> = Rc::new(move || cmd(UiCommand::Cancel));
-        let panel = Rc::new(Panel::new(on_source, on_capture, on_close));
+        let weak = overlay.state();
+        let on_mode: Rc<dyn Fn(Mode)> = Rc::new(move |m| {
+            if let Some(st) = weak.upgrade() {
+                apply_mode(&st, m);
+            }
+        });
+        let weak = overlay.state();
+        let on_pointer: Rc<dyn Fn(bool)> = Rc::new(move |p| {
+            if let Some(st) = weak.upgrade() {
+                apply_pointer(&st, p);
+            }
+        });
+        let panel = Rc::new(Panel::new(
+            on_source, on_capture, on_close, on_mode, on_pointer,
+        ));
+        panel.set_mode(mode);
+        panel.set_pointer(pointer);
         overlay.add_decoration(&panel.widget());
-        overlay.set_on_source_changed(Rc::new(move |s| panel.set_source(s)));
+        overlay.state.borrow_mut().panel = Some(panel);
         // Present the panel window last so it ends up with keyboard focus.
         for (i, w) in overlay.windows.iter().enumerate() {
             if i != PANEL_MONITOR {
@@ -261,10 +298,6 @@ impl Overlay {
         }
     }
 
-    pub(crate) fn set_on_source_changed(&self, f: Rc<dyn Fn(Source)>) {
-        self.state.borrow_mut().on_source_changed = Some(f);
-    }
-
     pub(crate) fn state(&self) -> Weak<RefCell<OverlayState>> {
         Rc::downgrade(&self.state)
     }
@@ -286,7 +319,7 @@ impl Overlay {
         {
             let mut s = self.state.borrow_mut();
             s.closing = true;
-            s.on_source_changed = None;
+            s.panel = None;
         }
         for w in &self.windows {
             w.close();
@@ -297,17 +330,47 @@ impl Overlay {
 
 /// Switches between Selection and Screen and lets the panel know.
 pub(crate) fn apply_source(state: &Rc<RefCell<OverlayState>>, source: Source) {
-    let notify = {
+    let panel = {
         let mut s = state.borrow_mut();
         if source == Source::Window || s.source == source {
             return;
         }
         s.source = source;
         s.redraw();
-        s.on_source_changed.clone()
+        s.panel.clone()
     };
-    if let Some(f) = notify {
-        f(source);
+    if let Some(p) = panel {
+        p.set_source(source);
+    }
+}
+
+/// Switches between screenshot and record mode and lets the panel know.
+pub(crate) fn apply_mode(state: &Rc<RefCell<OverlayState>>, mode: Mode) {
+    let panel = {
+        let mut s = state.borrow_mut();
+        if s.mode == mode {
+            return;
+        }
+        s.mode = mode;
+        s.panel.clone()
+    };
+    if let Some(p) = panel {
+        p.set_mode(mode);
+    }
+}
+
+/// Turns Show Pointer on or off (record mode only) and lets the panel know.
+pub(crate) fn apply_pointer(state: &Rc<RefCell<OverlayState>>, pointer: bool) {
+    let panel = {
+        let mut s = state.borrow_mut();
+        if s.mode != Mode::Record || s.pointer == pointer {
+            return;
+        }
+        s.pointer = pointer;
+        s.panel.clone()
+    };
+    if let Some(p) = panel {
+        p.set_pointer(pointer);
     }
 }
 
@@ -401,8 +464,19 @@ fn attach_input(
         };
         match command {
             Command::Capture => {
-                let target = st.borrow().target();
-                cmd(UiCommand::Capture(target));
+                let command = st.borrow().capture();
+                cmd(command);
+            }
+            Command::ToggleMode => {
+                let next = match st.borrow().mode {
+                    Mode::Screenshot => Mode::Record,
+                    Mode::Record => Mode::Screenshot,
+                };
+                apply_mode(&st, next);
+            }
+            Command::TogglePointer => {
+                let next = !st.borrow().pointer;
+                apply_pointer(&st, next);
             }
             Command::Cancel => cmd(UiCommand::Cancel),
             Command::SetSource(s) => apply_source(&st, s),

@@ -31,6 +31,8 @@ pub struct UiState {
     pub last_selection: Option<SavedSelection>,
     /// GNOME's restore token for the remembered screen share.
     pub screencast_token: Option<String>,
+    /// Show Pointer for recordings; `None` means on.
+    pub record_pointer: Option<bool>,
 }
 
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
@@ -109,6 +111,7 @@ mod tests {
                 h: 4.,
             }),
             screencast_token: Some("token".into()),
+            record_pointer: Some(false),
         };
         save(&p, &s).unwrap();
         assert_eq!(load::<UiState>(&p), s);
