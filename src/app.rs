@@ -191,12 +191,24 @@ fn dispatch(app: &adw::Application, st: &Shared, event: Event) {
 fn run_effect(app: &adw::Application, st: &Shared, effect: Effect) {
     match effect {
         Effect::StartGrab => start_grab(app, st),
-        Effect::ShowOverlay => show_overlay(app, st),
+        Effect::ShowOverlay(_) => show_overlay(app, st),
         Effect::StartSave => start_save(app, st),
         Effect::HideOverlay => hide_overlay(st),
         Effect::NotifySaved(path) => notify::notify_saved(app, path.as_deref()),
         Effect::NotifyError(message) => notify::notify_error(app, &message),
         Effect::ReleaseMemory => crate::mem::release_soon(),
+        // Recording is wired up in a later task; until then a record capture fails cleanly.
+        Effect::StartRecording => {
+            let (app, st) = (app.clone(), st.clone());
+            glib::idle_add_local_once(move || {
+                dispatch(
+                    &app,
+                    &st,
+                    Event::RecordingFailed("Recording isn't available yet.".into()),
+                )
+            });
+        }
+        Effect::StopRecording | Effect::NotifyRecorded(_) => {}
     }
 }
 
@@ -276,7 +288,11 @@ fn show_overlay(app: &adw::Application, st: &Shared) {
             UiCommand::Capture(target) => {
                 timing::mark("capture-pressed");
                 st.borrow_mut().target = Some(target);
-                dispatch(&app_for_cmd, &st, Event::Capture);
+                dispatch(
+                    &app_for_cmd,
+                    &st,
+                    Event::Capture(crate::controller::Mode::Screenshot),
+                );
             }
             UiCommand::Cancel => dispatch(&app_for_cmd, &st, Event::Cancel),
         }
