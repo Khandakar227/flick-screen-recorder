@@ -115,4 +115,21 @@ mod tests {
         assert!(mkv.exists());
         assert!(!mp4.exists());
     }
+
+    #[test]
+    fn remux_with_audio_keeps_both_tracks() {
+        gst::init().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let (mkv, mp4) = (t.path().join("a.mkv"), t.path().join("a.mp4"));
+        run(&format!(
+            "videotestsrc num-buffers=60 ! video/x-raw,width=320,height=240,framerate=30/1 ! x264enc ! h264parse ! queue ! mux. \
+             audiotestsrc num-buffers=94 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! queue ! mux. \
+             matroskamux name=mux ! filesink location=\"{}\"",
+            mkv.display()
+        ));
+        remux(&mkv, &mp4, true).unwrap();
+        let s = crate::record::testutil::inspect(&mp4, "qtdemux");
+        assert_eq!(s.video.as_ref().map(|v| v.buffers), Some(60), "{s:?}");
+        assert!(s.audio.as_ref().is_some_and(|a| a.buffers > 0), "{s:?}");
+    }
 }

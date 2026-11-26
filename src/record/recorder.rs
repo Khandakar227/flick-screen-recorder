@@ -5,10 +5,13 @@
 //! appsrc, labelled as system-memory BGRx and carrying a crop meta. VA imports
 //! the DMA-BUFs directly (spike S2b), so pixels never pass through the CPU.
 
+use super::audio::AudioPlan;
 use super::encoder::Encoder;
-#[cfg(test)]
-use super::pipeline::test_source_description;
 use super::pipeline::{encode_description, source_description};
+#[cfg(test)]
+use super::pipeline::{
+    encode_description_with_test_audio, test_audio_branch, test_source_description,
+};
 use super::region::{rescale_crop, Crop};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -32,6 +35,14 @@ pub enum Source {
     Test {
         width: u32,
         height: u32,
+    },
+    /// A moving test pattern plus test tones as sound sources (tests only):
+    /// `(name, frequency, fail after this many buffers)`.
+    #[cfg(test)]
+    TestWithAudio {
+        width: u32,
+        height: u32,
+        branches: Vec<(String, u32, Option<u32>)>,
     },
 }
 
@@ -69,6 +80,10 @@ struct Inner {
     source_ended: Cell<bool>,
     finished: Cell<bool>,
     failure: RefCell<Option<String>>,
+    /// Sound sources by branch name (`desktop`, `mic`), each `audio-{name}…`.
+    audio_branches: Vec<String>,
+    /// Branches whose device failed and were ended early.
+    silenced: RefCell<Vec<String>>,
     /// The PipeWire connection; closed once the recording is finished.
     fd: RefCell<Option<OwnedFd>>,
     watches: RefCell<Vec<gst::bus::BusWatchGuard>>,
@@ -115,16 +130,40 @@ impl Recorder {
         stream: (u32, u32),
         crop: Crop,
         encoder: Encoder,
+        audio: Option<AudioPlan>,
         out_mkv: PathBuf,
         on_event: Rc<dyn Fn(RecorderEvent)>,
     ) -> Result<Recorder, String> {
-        let encode = launch(&encode_description(encoder, stream, crop, &out_mkv, None)?)?;
+        let mut audio_branches = Vec::new();
+        if let Some(plan) = &audio {
+            if plan.desktop {
+                audio_branches.push("desktop".to_string());
+            }
+            if plan.mic.is_some() {
+                audio_branches.push("mic".to_string());
+            }
+        }
+        let encode_desc = match &source {
+            #[cfg(test)]
+            Source::TestWithAudio { branches, .. } => {
+                audio_branches = branches.iter().map(|(n, _, _)| n.clone()).collect();
+                let b: Vec<String> = branches
+                    .iter()
+                    .map(|(n, f, e)| test_audio_branch(n, *f, *e))
+                    .collect();
+                encode_description_with_test_audio(encoder, stream, crop, &out_mkv, &b)?
+            }
+            _ => encode_description(encoder, stream, crop, &out_mkv, audio.as_ref())?,
+        };
+        let encode = launch(&encode_desc)?;
         let (source_desc, fd) = match source {
             Source::ScreenShare { fd, node } => {
                 (source_description(fd.as_raw_fd(), node), Some(fd))
             }
             #[cfg(test)]
-            Source::Test { width, height } => (test_source_description(width, height), None),
+            Source::Test { width, height } | Source::TestWithAudio { width, height, .. } => {
+                (test_source_description(width, height), None)
+            }
         };
         let source = launch(&source_desc)?;
         let appsrc = encode
@@ -196,6 +235,8 @@ impl Recorder {
             source_ended: Cell::new(false),
             finished: Cell::new(false),
             failure: RefCell::new(None),
+            audio_branches,
+            silenced: RefCell::new(Vec::new()),
             fd: RefCell::new(fd),
             watches: RefCell::new(Vec::new()),
         });
@@ -273,12 +314,21 @@ fn watch_buses(inner: &Rc<Inner>) -> Result<(), String> {
                 }
                 gst::MessageView::Eos(_) => finish(&inner),
                 gst::MessageView::Error(e) => {
-                    inner
-                        .failure
-                        .borrow_mut()
-                        .get_or_insert_with(|| e.error().to_string());
-                    // An errored pipeline sends no EOS: close what was written now.
-                    finish(&inner);
+                    let lost = msg.src().and_then(|src| {
+                        audio_branch_of(&inner.audio_branches, src.name().as_str())
+                    });
+                    if let Some(branch) = lost {
+                        // A sound device went away: that source goes silent, the recording goes on.
+                        eprintln!("flick: lost the {branch} sound source: {}", e.error());
+                        silence(&inner, &branch);
+                    } else {
+                        inner
+                            .failure
+                            .borrow_mut()
+                            .get_or_insert_with(|| e.error().to_string());
+                        // An errored pipeline sends no EOS: close what was written now.
+                        finish(&inner);
+                    }
                 }
                 _ => {}
             }
@@ -292,12 +342,46 @@ fn watch_buses(inner: &Rc<Inner>) -> Result<(), String> {
     Ok(())
 }
 
+/// The sound branch an element belongs to: `audio-mic`, `audio-mic-convert`…
+/// belong to `mic`. Shared elements (the mixer, the AAC encoder) belong to none.
+fn audio_branch_of(branches: &[String], element: &str) -> Option<String> {
+    let rest = element.strip_prefix("audio-")?;
+    branches
+        .iter()
+        .find(|b| rest == b.as_str() || rest.starts_with(&format!("{b}-")))
+        .cloned()
+}
+
+/// Ends a failed sound branch at the mixer, so mixing (and stopping) carries on without it.
+fn silence(inner: &Rc<Inner>, branch: &str) {
+    if inner.silenced.borrow().iter().any(|b| b == branch) {
+        return;
+    }
+    inner.silenced.borrow_mut().push(branch.to_string());
+    let mixer_pad = inner
+        .encode
+        .by_name(&format!("audio-{branch}-queue"))
+        .and_then(|q| q.static_pad("src"))
+        .and_then(|p| p.peer());
+    if let Some(pad) = mixer_pad {
+        pad.send_event(gst::event::Eos::new());
+    }
+}
+
 fn stop(inner: &Rc<Inner>) {
     if inner.stopping.replace(true) || inner.finished.get() {
         return;
     }
     let _ = inner.source.set_state(gst::State::Null);
     let _ = inner.appsrc.end_of_stream();
+    // Live sound sources never end on their own; end them so the file can close.
+    for branch in &inner.audio_branches {
+        if !inner.silenced.borrow().contains(branch) {
+            if let Some(src) = inner.encode.by_name(&format!("audio-{branch}")) {
+                src.send_event(gst::event::Eos::new());
+            }
+        }
+    }
     let weak = Rc::downgrade(inner);
     glib::timeout_add_local_once(STOP_TIMEOUT, move || {
         if let Some(inner) = weak.upgrade() {
@@ -325,6 +409,7 @@ mod tests {
     use super::*;
     use crate::record::encoder::pick_installed;
     use crate::record::region::Crop;
+    use crate::record::testutil::inspect;
     use gstreamer as gst;
     use gtk::glib;
     use std::cell::RefCell;
@@ -402,6 +487,7 @@ mod tests {
                 (640, 360),
                 crop,
                 pick_installed().unwrap(),
+                None,
                 out.clone(),
                 Rc::new(move |e| ev.borrow_mut().push(e)),
             )
@@ -494,6 +580,121 @@ mod tests {
                 .filter(|e| matches!(e, RecorderEvent::Finished(_)))
                 .count();
             assert_eq!(n, 1);
+        });
+    }
+
+    fn with_audio_recording(
+        branches: Vec<(&str, u32, Option<u32>)>,
+        body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path),
+    ) {
+        gst::init().unwrap();
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tmp.path().join("rec.mkv");
+            let events: Events = Rc::new(RefCell::new(Vec::new()));
+            let ev = events.clone();
+            let rec = Recorder::start(
+                Source::TestWithAudio {
+                    width: 640,
+                    height: 360,
+                    branches: branches
+                        .into_iter()
+                        .map(|(n, f, e)| (n.to_string(), f, e))
+                        .collect(),
+                },
+                (640, 360),
+                FULL,
+                pick_installed().unwrap(),
+                None,
+                out.clone(),
+                Rc::new(move |e| ev.borrow_mut().push(e)),
+            )
+            .unwrap();
+            body(&ctx, &rec, &events, &out);
+        })
+        .unwrap();
+    }
+
+    fn record_two_seconds(ctx: &glib::MainContext, rec: &Recorder, ev: &Events) {
+        run_until(ctx, Duration::from_secs(2), || false);
+        rec.stop();
+        run_until(ctx, Duration::from_secs(10), || finished(ev));
+    }
+
+    #[test]
+    fn records_with_two_audio_sources() {
+        with_audio_recording(
+            vec![("desktop", 440, None), ("mic", 880, None)],
+            |ctx, rec, ev, out| {
+                record_two_seconds(ctx, rec, ev);
+                assert_eq!(
+                    ev.borrow().last(),
+                    Some(&RecorderEvent::Finished(Ok(out.to_path_buf())))
+                );
+                let s = inspect(out, "matroskademux");
+                assert!(s.video.as_ref().unwrap().buffers >= 45, "{s:?}");
+                assert!(
+                    s.audio.as_ref().unwrap().span() >= gst::ClockTime::from_mseconds(1800),
+                    "{s:?}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn av_start_times_align() {
+        with_audio_recording(vec![("desktop", 440, None)], |ctx, rec, ev, out| {
+            record_two_seconds(ctx, rec, ev);
+            let s = inspect(out, "matroskademux");
+            let v = s.video.unwrap().first_pts.unwrap().nseconds() as i64;
+            let a = s.audio.unwrap().first_pts.unwrap().nseconds() as i64;
+            assert!(
+                (v - a).abs() <= 50_000_000,
+                "video starts {v} ns, audio {a} ns"
+            );
+        });
+    }
+
+    #[test]
+    fn audio_branch_error_keeps_recording() {
+        with_audio_recording(
+            vec![("desktop", 440, None), ("mic", 880, Some(20))],
+            |ctx, rec, ev, out| {
+                record_two_seconds(ctx, rec, ev);
+                assert_eq!(
+                    ev.borrow().last(),
+                    Some(&RecorderEvent::Finished(Ok(out.to_path_buf())))
+                );
+                let s = inspect(out, "matroskademux");
+                assert!(s.video.as_ref().unwrap().buffers >= 45, "{s:?}");
+                assert!(s.audio.is_some(), "{s:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn stop_with_audio_is_prompt() {
+        with_audio_recording(vec![("desktop", 440, None)], |ctx, rec, ev, _out| {
+            run_until(ctx, Duration::from_secs(1), || false);
+            let t = Instant::now();
+            rec.stop();
+            run_until(ctx, Duration::from_secs(10), || finished(ev));
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "stop took {:?}",
+                t.elapsed()
+            );
+        });
+    }
+
+    #[test]
+    fn records_without_audio() {
+        with_recording(FULL, |ctx, rec, ev, out| {
+            record_two_seconds(ctx, rec, ev);
+            let s = inspect(out, "matroskademux");
+            assert!(s.video.is_some());
+            assert!(s.audio.is_none(), "{s:?}");
         });
     }
 }

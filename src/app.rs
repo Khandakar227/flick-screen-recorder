@@ -330,7 +330,8 @@ async fn begin_recording(
         fd,
         node: share.node,
     };
-    let recorder = match Recorder::start(source, stream, crop, encoder, mkv.clone(), on_event) {
+    let recorder = match Recorder::start(source, stream, crop, encoder, None, mkv.clone(), on_event)
+    {
         Ok(recorder) => recorder,
         Err(e) => {
             share.close().await;
