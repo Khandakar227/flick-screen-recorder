@@ -28,7 +28,7 @@ I record my screen a lot on Ubuntu, and none of the options I tried did the job.
 - **OBS** can do everything, but it's heavy on a laptop, and it dropped one of my recordings halfway through.
 - **Kooha** records sound, but picking an area is painful. You can't select precisely, and the whole flow feels clumsy.
 
-So I wrote my own in Rust. It keeps the part GNOME gets right, the Print key and its screenshot UI, and adds the features I was missing.
+So this one's written in Rust. It keeps the part GNOME gets right, the Print key and its screenshot UI, and adds the features I was missing.
 
 ## What it does today
 
