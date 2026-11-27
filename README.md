@@ -50,14 +50,35 @@ So this one's written in Rust. It keeps the part GNOME gets right, the Print key
 
 ## Resource usage
 
-Measured on the laptop Flick is built for: a 12th-gen Intel Core i7-1255U with Iris Xe graphics and 16 GB of RAM, running Ubuntu 24.04 with GNOME 46 on Wayland. The screen is 1920×1080. These numbers come from a deliberately busy run: a 1080p test video was playing full screen, and a large C++ build was using six cores in the background.
+Measured on the laptop Flick is built for: a 12th-gen Intel Core i7-1255U with Iris Xe graphics and 16 GB of RAM, running Ubuntu 24.04 with GNOME 46 on Wayland. The screen is 1920×1080 at 144 Hz. Other heavy work was running in the background during every run, so the numbers are on the pessimistic side.
+
+### Compared with GNOME's built-in recorder
+
+The two recorders took turns, twice each, recording the same thing: a 1080p test video playing full screen, with the pointer shown and no sound. GNOME's recorder was started through the same service its <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> recorder uses, with its default settings. Each figure is the average over the steady part of each 70-second recording. The load average was 7–11 from other work, the same for both.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/cpu-recording-dark.svg">
-  <img src="docs/images/cpu-recording-light.svg" alt="CPU used while recording the full screen at 1080p, 30 fps, with the mic on: Flick 12.3% of one core, GNOME Shell 5.6% extra, PipeWire 0.4% extra." width="720">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/cpu-vs-gnome-dark.svg">
+  <img src="docs/images/cpu-vs-gnome-light.svg" alt="CPU used while recording the full screen with a 1080p video playing: Flick 12.1% of one core in total (4.8% its own process, 7.3% extra for GNOME Shell); GNOME's recorder 94.8% (82.1% its own process, 12.7% extra for GNOME Shell)." width="720">
 </picture>
 
-Recording the full screen costs about **18% of one CPU core in total**. That's Flick's own work plus GNOME Shell and PipeWire handing it the frames. The heavy lifting (cropping, colour conversion and H.264 encoding) runs on the GPU. Second by second, Flick's share stays between 10% and 15% nine times out of ten.
+GNOME's recorder encodes H.264 on the CPU (openh264) and needs most of a core to keep up with a 1080p video. Flick does the colour conversion and encoding on the GPU through VA-API, so recording the same screen costs **about an eighth as much: 12% of one core against 95%**. Most of Flick's share is GNOME Shell's work handing over the frames.
+
+| | Flick | GNOME's recorder |
+|---|---|---|
+| CPU, the recorder's own process | 4.8% of one core (95th percentile 7.0%) | 82% (95th percentile 90%) |
+| Extra CPU for GNOME Shell | 7.3% | 12.7% |
+| H.264 encoder | Intel GPU (VA-API), High profile | CPU (openh264), Constrained Baseline profile |
+| File size, 1080p video | 38–40 MB per minute | 55 MB per minute |
+| Memory while recording | 198 MB (the whole app, which stays running) | 167 MB (a helper that exits after recording) |
+| Video frames kept | 87–91% | 94% |
+
+Flick's files were about 30% smaller, with no visible difference on the test pattern.
+
+GNOME's recorder kept more of the video's frames. Both lose about 5%, most likely because the screen refreshes at 144 Hz and both capture at most 30 frames a second. Flick loses another 4–8%, because it writes a constant 30 fps: when two frames land in the same 1/30 s slot, one is dropped and the next slot repeats a frame. Writing frames with their real timing, as GNOME does, is on the list below.
+
+In an earlier, busier pair of runs (load average 16–23), GNOME's recorder used 96% of a core, and Flick used 14% while recording an area with the microphone on. Both lost a lot of frames under that load: Flick 14% and 53% in its two runs, GNOME 15% and 33%.
+
+### Flick on its own
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg">
@@ -67,14 +88,20 @@ Recording the full screen costs about **18% of one CPU core in total**. That's F
 | | Measured |
 |---|---|
 | Idle in the background | 0% CPU, 49 MB resident (29 MB proportional) |
-| <kbd>Print</kbd> → frozen screen with the panel | 160–340 ms in everyday use, 410–570 ms during the busy run |
+| <kbd>Print</kbd> → frozen screen with the panel | 160–340 ms in everyday use, 410–570 ms during a busy run |
 | Capture → image on the clipboard | 11–33 ms |
 | Capture → PNG saved | 34–90 ms |
-| CPU while recording 1080p30 with the mic | 12.3% of one core for Flick (95th percentile 14.9%), plus 6% for GNOME Shell and PipeWire |
-| Memory while recording | about 250 MB resident |
+| CPU while recording 1080p30 with the mic, during a big C++ build | 12.3% of one core for Flick (95th percentile 14.9%), plus 6% for GNOME Shell and PipeWire |
+| Memory while recording | 200–250 MB resident |
+| <kbd>Enter</kbd> → recording starts | 0.4–0.9 s, and up to 2.3 s on a very busy machine |
 | Killed with `kill -9` after a minute of recording | the `.mkv` left behind decodes completely: 1,741 frames plus stereo AAC |
 
-**Still being worked on:** memory doesn't drop back to its fresh-start level after the first capture; it stays at about 180–220 MB. Recording also starts 0.75–1 s after <kbd>Enter</kbd>, where the goal is under 0.25 s. Both are being fixed now, and this section will be updated with new numbers. A side-by-side comparison with GNOME's built-in recorder is coming too.
+**Still being worked on:**
+- Memory doesn't drop back to its fresh-start level after the first capture; it stays at about 170–220 MB.
+- Recording starts 0.4–0.9 s after <kbd>Enter</kbd>, where the goal is under 0.25 s.
+- Flick drops 4–8% more of a video's frames than GNOME's recorder, as described above.
+
+This section will be updated with new numbers as these are fixed.
 
 The raw measurements and how they were taken are in [`docs/spikes/`](docs/spikes/).
 
