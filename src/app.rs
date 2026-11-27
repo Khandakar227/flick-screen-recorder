@@ -25,7 +25,7 @@ pub // Linux signal numbers (glib takes plain integers).
 const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
-const APP_ID: &str = "io.github.flick.Flick";
+const APP_ID: &str = "io.github.khandakar227.Flick";
 
 /// How long after the overlay closes the recording's screen share starts.
 /// GNOME fades a closing window out over 150 ms; the first frame must come
@@ -785,6 +785,23 @@ fn save_dir(config: &Config) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn desktop_file_and_icon_are_named_after_the_app_id() {
+        // GNOME matches the running app, its notifications and its icon to
+        // these files by the app ID, so all of them must use the same one.
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        let desktop = data.join(format!("{APP_ID}.desktop.in"));
+        let text = std::fs::read_to_string(&desktop)
+            .unwrap_or_else(|e| panic!("{}: {e}", desktop.display()));
+        assert!(
+            text.lines().any(|l| l == format!("Icon={APP_ID}")),
+            "{} doesn't use the icon {APP_ID}",
+            desktop.display()
+        );
+        let icon = data.join("icons").join(format!("{APP_ID}.svg"));
+        assert!(icon.exists(), "no icon at {}", icon.display());
+    }
 
     #[test]
     fn a_recording_holds_logout_until_it_is_finished() {

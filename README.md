@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="data/icons/io.github.flick.Flick.svg" width="128" height="128" alt="Flick logo: a selection being dragged out around a record button">
+  <img src="data/icons/io.github.khandakar227.Flick.svg" width="128" height="128" alt="Flick logo: a selection being dragged out around a record button">
 </p>
 
 <h1 align="center">Flick</h1>
@@ -128,8 +128,8 @@ You also need Rust. If you don't have it, install it with [rustup](https://rustu
 **2. Build and install it for your user**
 
 ```sh
-git clone https://github.com/<you>/flick.git
-cd flick
+git clone https://github.com/Khandakar227/flick-screen-recorder.git
+cd flick-screen-recorder
 ./scripts/dev-install.sh
 ```
 
@@ -145,9 +145,9 @@ Run `flick` or open it from the app grid. It asks **"Use Print for Flick?"** Cho
 flick --restore-shortcuts   # Print opens GNOME's screenshot tool again
 flick --quit
 rm ~/.local/bin/flick \
-   ~/.local/share/applications/io.github.flick.Flick.desktop \
-   ~/.config/autostart/io.github.flick.Flick.desktop \
-   ~/.local/share/icons/hicolor/scalable/apps/io.github.flick.Flick.svg
+   ~/.local/share/applications/io.github.khandakar227.Flick.desktop \
+   ~/.config/autostart/io.github.khandakar227.Flick.desktop \
+   ~/.local/share/icons/hicolor/scalable/apps/io.github.khandakar227.Flick.svg
 rm -r ~/.config/flick ~/.local/state/flick   # settings and remembered choices
 ```
 

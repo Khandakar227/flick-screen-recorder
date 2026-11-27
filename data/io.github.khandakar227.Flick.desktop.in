@@ -2,7 +2,7 @@
 Name=Flick
 Comment=Take screenshots and record your screen
 Exec=@BIN@
-Icon=io.github.flick.Flick
+Icon=io.github.khandakar227.Flick
 Type=Application
 Categories=Utility;GTK;
 StartupNotify=true

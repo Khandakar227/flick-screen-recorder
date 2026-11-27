@@ -6,9 +6,16 @@ cd "$(dirname "$0")/.."
 cargo build --release
 
 BIN="$HOME/.local/bin/flick"
-APP_ID="io.github.flick.Flick"
+APP_ID="io.github.khandakar227.Flick"
 ICONS="$HOME/.local/share/icons/hicolor/scalable/apps"
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.config/autostart" "$ICONS"
+
+# Flick's app ID used to be io.github.flick.Flick; remove what that installed
+# so there's one app-grid entry and one autostart entry.
+OLD_ID="io.github.flick.Flick"
+rm -f "$HOME/.local/share/applications/$OLD_ID.desktop" \
+      "$HOME/.config/autostart/$OLD_ID.desktop" \
+      "$ICONS/$OLD_ID.svg"
 
 # Replace the binary atomically so a running instance keeps its old file.
 install -m 755 target/release/flick "$BIN.new"
