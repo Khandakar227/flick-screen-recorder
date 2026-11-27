@@ -101,14 +101,21 @@ Stopping the share from GNOME's indicator during a recording produced a finished
 |---|---|---|
 | Flick, round 1 | 9.2% | 9.2% |
 | Flick, round 2 | 13.3% | 13.3% |
-| GNOME, round 1 | 5.7% | 5.2% |
-| GNOME, round 2 | 5.6% | 4.5% |
+| GNOME, round 1 | 5.7% | 4.6% |
+| GNOME, round 2 | 5.6% | 4.3% |
+
+*Measurement note (corrected 2026-11-27).* `ffmpeg … -f rawvideo` forces a constant frame rate by default, padding or dropping frames to the stream's nominal rate. That distorts variable-rate files such as GNOME's. `framematch.py` and `compare_analyze.py` now decode with `-fps_mode passthrough`, and every figure in this file comes from that. Flick's run-2 files had a constant rate and were unaffected. GNOME's skip figures didn't change, and its repeats moved from 5.2/4.5% to 4.6/4.3%.
 
 Flick's repeats and skips are equal in number, which is the signature of `videorate` forcing a constant rate. A frame that arrives early shares a 1/30 s slot with its neighbour; one of the two is dropped, and the empty slot repeats a frame. GNOME writes each frame with its own timestamp. GNOME's 5% is most likely the 30 fps cap meeting 144 Hz presentation, and Flick pays that as well.
 
-**Candidate fixes:**
-- Keep the capture timestamps and write a variable frame rate, as GNOME does. This needs a check that `vah264lpenc` and the MP4 are happy with `framerate=0/1`, and that seeking still works when a still screen sends few frames, since `key-int-max` counts frames.
-- Or capture at up to 60 fps and let `videorate` choose the nearest frame for each slot.
+**Fix (commit e7f8f22):**
+- `videorate` is gone. Frames reach the encoder with the time they arrived, which is a variable rate, as GNOME uses.
+- GStreamer 1.24's VA encoders ignore incoming timestamps. They stamp their output as `start + n × 1/30 s` (checked with a probe: frames pushed at 0.6, 1.1 and 1.6 s came out 33 ms apart). Pad probes around the encoder (`name=video-enc`) therefore queue each frame's time on the way in and put it back on the way out, keeping the encoder's constant output offset (GstVideoEncoder's 1000 h). There are no B-frames, so frames leave in the order they went in. x264 keeps timestamps by itself, and the probes are harmless there.
+- `videorate` also filled from the start of the stream (its default `skip-to-first=false`), so the picture began exactly with the sound. Without it, the picture started 30–500 ms late: later by the first frame's delay, or by the fade-out skip. The first frame is now stamped at 0.
+- Tests:
+  - A 20 fps source gives exactly one recorded frame per sent frame, plus the one repeated at stop, for both VA and x264. Before the fix it gave 61 for 40.
+  - A still screen keeps its 2.5 s length through the MP4 remux.
+  - `initial_frames_can_be_skipped` now checks that the video starts at 0. Before the fix it started at 0.508 s.
 
 ### Start
 
@@ -123,12 +130,40 @@ The first attempt at run 2 had a driver bug: the Screen button was found by its 
 
 - **Flick (area, mic): 14.16% own CPU** (p95 17.48), +2.4% GNOME Shell, +0.7% PipeWire.
 - **GNOME (full screen, no sound): 96.1% own CPU** (p95 107.4), +13.6% GNOME Shell.
-- **Frames skipped:** Flick 52.8% and 14.1%; GNOME 14.8% and 32.5%. Under this load both fall far behind. Some of that may be `ffplay` itself dropping frames, which this method can't separate out.
+- **Frames skipped:** Flick 52.8% and 14.1%; GNOME 14.8% and 29.2%. Under this load both fall far behind. Some of that may be `ffplay` itself dropping frames, which this method can't separate out.
 - **Flick's start:** 2,258 ms and 773 ms. The overlay took 1,880 ms to appear in the first round.
+
+## Run 3: after the frame-timing fix (2026-11-27)
+
+The same procedure as run 2, with the fixed build installed. The load average was 11–16, higher than run 2's 7–11.
+
+| | Flick | GNOME's recorder |
+|---|---|---|
+| Own process CPU, mean (p95) | **4.80** (6.44); rounds 5.34 and 4.30 | **85.25** (102.17); rounds 90.82 and 79.78 |
+| GNOME Shell (baseline 12.22) | **+4.78** | **+10.67** |
+| Total extra | **9.6** | **95.9** |
+| Size | 37.4–40.3 MB/min | 52.0–55.5 MB/min |
+| Frames stored in 70 s | 1,823 and 1,976 (variable rate) | 1,901 and 2,075 |
+| Max RSS | 197 MB | 166 MB |
+
+| | Source frames skipped | Repeats |
+|---|---|---|
+| Flick, round 1 | 15.5% | 3.7% |
+| Flick, round 2 | 8.9% | 3.7% |
+| GNOME, round 1 | 13.1% | 3.8% |
+| GNOME, round 2 | 7.9% | 6.1% |
+
+- **Repeats** fell from 9–13% to 3.7%, the same level as GNOME. The doubled frames are gone.
+- **Skips:** both recorders skipped more than in run 2 because of the load. Round by round, Flick is 1–2.4 points behind GNOME. That's within the variation between sessions (GNOME skipped 5.6% in run 2 and 13.1% here), so this run can't say whether the gap is real.
+- **Frame intervals** (5th–95th percentile): Flick 31–49 ms and 33–41 ms; GNOME 33–50 ms and 33–35 ms. Flick stamps frames when they arrive at its bridge (appsrc `do-timestamp`), while GNOME's come from PipeWire. So Flick's timing jitters a little more.
+- **Start** (<kbd>Enter</kbd> to the first frame): 911 ms (overlay 1,039 ms under load) and 371 ms.
+- One GNOME round had a higher match error (median 6.96, p99 8.15, and 34 backward steps). Something on screen, probably a notification, covered part of the video.
 
 ## Still to do
 
-- **Frame pacing:** keep every captured frame (see the candidate fixes above), then re-run `framematch.py`.
+- **Frame timestamps from PipeWire:** use the buffer's capture time, mapped into the encoder's running time, instead of the arrival time, so frame timing is as even as GNOME's.
+- **A quieter comparison:** settle whether Flick still skips 1–2 points more than GNOME.
+- **A flaky test under load:** `initial_frames_can_be_skipped` calls `skip_initial` after the recording has started, so a frame can slip in first. This was seen once in about 20 suite runs. `av_start_times_align` failed in a few runs during the fix, before the first frame was stamped at 0. It has passed every run since.
 - **Frame loss under heavy load:** find out whether Flick or the player falls behind, for example by playing the video with hardware decoding.
 - **Desktop-sound A/V sync:** flash-vs-beep offsets over 10 minutes; the analysis script is ready.
 - **10-minute run on a quieter machine.**

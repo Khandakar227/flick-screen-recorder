@@ -42,7 +42,7 @@ So this one's written in Rust. It keeps the part GNOME gets right, the Print key
 - **Microphone and desktop sound,** separately or together, mixed into one track. Pick which microphone from the ▾ menu. Desktop sound follows your default output, so plugging in headphones mid-recording just works.
 - **Show Pointer** on or off.
 - Press <kbd>Print</kbd> again to stop, or use the stop button in GNOME's top-bar indicator. You get an MP4 (H.264 and AAC) in `~/Videos/Screencasts`.
-- **Hardware encoding** on Intel graphics through VA-API, at a constant 30 fps. Without it, Flick falls back to x264.
+- **Hardware encoding** on Intel graphics through VA-API, at up to 30 fps. Like GNOME's recorder, Flick keeps each frame at the moment it appeared on screen, so nothing is dropped or doubled to fit a fixed rate. Without VA-API, Flick falls back to x264.
 - **Crash-safe files:** Flick records into Matroska and turns it into an MP4 when you stop, which takes about a second and doesn't re-encode. If Flick crashes or is killed mid-recording, the `.mkv` stays playable.
 - **It doesn't lose your recording.** If a microphone is missing, Flick records without it and tells you. If you log out or the app is told to quit, the recording is finished first.
 
@@ -54,29 +54,32 @@ Measured on the laptop Flick is built for: a 12th-gen Intel Core i7-1255U with I
 
 ### Compared with GNOME's built-in recorder
 
-The two recorders took turns, twice each, recording the same thing: a 1080p test video playing full screen, with the pointer shown and no sound. GNOME's recorder was started through the same service its <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> recorder uses, with its default settings. Each figure is the average over the steady part of each 70-second recording. The load average was 7–11 from other work, the same for both.
+The two recorders took turns, twice each, recording the same thing: a 1080p test video playing full screen, with the pointer shown and no sound. GNOME's recorder was started through the same service its <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> recorder uses, with its default settings. Each figure is the average over the steady part of each 70-second recording. Other work kept the load average at 11–16, the same for both.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/cpu-vs-gnome-dark.svg">
-  <img src="docs/images/cpu-vs-gnome-light.svg" alt="CPU used while recording the full screen with a 1080p video playing: Flick 12.1% of one core in total (4.8% its own process, 7.3% extra for GNOME Shell); GNOME's recorder 94.8% (82.1% its own process, 12.7% extra for GNOME Shell)." width="720">
+  <img src="docs/images/cpu-vs-gnome-light.svg" alt="CPU used while recording the full screen with a 1080p video playing: Flick 9.6% of one core in total (4.8% its own process, 4.8% extra for GNOME Shell); GNOME's recorder 95.9% (85.2% its own process, 10.7% extra for GNOME Shell)." width="720">
 </picture>
 
-GNOME's recorder encodes H.264 on the CPU (openh264) and needs most of a core to keep up with a 1080p video. Flick does the colour conversion and encoding on the GPU through VA-API, so recording the same screen costs **about an eighth as much: 12% of one core against 95%**. Most of Flick's share is GNOME Shell's work handing over the frames.
+GNOME's recorder encodes H.264 on the CPU (openh264) and needs most of a core to keep up with a 1080p video. Flick does the colour conversion and encoding on the GPU through VA-API, so recording the same screen costs **about a tenth as much: 10% of one core against 96%**. Half of Flick's share is GNOME Shell's work handing over the frames. An earlier session gave 12% against 95%.
 
 | | Flick | GNOME's recorder |
 |---|---|---|
-| CPU, the recorder's own process | 4.8% of one core (95th percentile 7.0%) | 82% (95th percentile 90%) |
-| Extra CPU for GNOME Shell | 7.3% | 12.7% |
+| CPU, the recorder's own process | 4.8% of one core (95th percentile 6.4%) | 85% (95th percentile 102%) |
+| Extra CPU for GNOME Shell | 4.8% | 10.7% |
 | H.264 encoder | Intel GPU (VA-API), High profile | CPU (openh264), Constrained Baseline profile |
-| File size, 1080p video | 38–40 MB per minute | 55 MB per minute |
-| Memory while recording | 198 MB (the whole app, which stays running) | 167 MB (a helper that exits after recording) |
-| Video frames kept | 87–91% | 94% |
+| File size, 1080p video | 37–40 MB per minute | 52–55 MB per minute |
+| Memory while recording | 197 MB (the whole app, which stays running) | 166 MB (a helper that exits after recording) |
+| Video frames missed | 9% and 16% | 8% and 13% |
+| Frames that repeat the one before | 3.7% | 4–6% |
 
 Flick's files were about 30% smaller, with no visible difference on the test pattern.
 
-GNOME's recorder kept more of the video's frames. Both lose about 5%, most likely because the screen refreshes at 144 Hz and both capture at most 30 frames a second. Flick loses another 4–8%, because it writes a constant 30 fps: when two frames land in the same 1/30 s slot, one is dropped and the next slot repeats a frame. Writing frames with their real timing, as GNOME does, is on the list below.
+**Smoothness.** Both recorders keep each frame at the moment it appeared, up to 30 a second. In this session both missed 8–16% of the video's frames because of the load. Round by round, Flick missed 1–2 points more than GNOME, which is less than GNOME's own variation between sessions: it missed 6% in a quieter one.
 
-In an earlier, busier pair of runs (load average 16–23), GNOME's recorder used 96% of a core, and Flick used 14% while recording an area with the microphone on. Both lost a lot of frames under that load: Flick 14% and 53% in its two runs, GNOME 15% and 33%.
+Flick used to write a constant 30 fps. When two frames landed in the same 1/30 s slot, one was dropped and the next slot repeated a frame, so 9–13% of frames were doubled and the same number lost, against GNOME's 6% in that session. That's fixed: Flick now repeats a frame as rarely as GNOME.
+
+In an earlier, busier pair of runs (load average 16–23, before that fix), GNOME's recorder used 96% of a core, and Flick used 14% while recording an area with the microphone on. Both lost a lot of frames under that load: Flick 14% and 53% in its two runs, GNOME 15% and 29%.
 
 ### Flick on its own
 
@@ -99,7 +102,8 @@ In an earlier, busier pair of runs (load average 16–23), GNOME's recorder used
 **Still being worked on:**
 - Memory doesn't drop back to its fresh-start level after the first capture; it stays at about 170–220 MB.
 - Recording starts 0.4–0.9 s after <kbd>Enter</kbd>, where the goal is under 0.25 s.
-- Flick drops 4–8% more of a video's frames than GNOME's recorder, as described above.
+- Under load, Flick may still miss slightly more of a video's frames than GNOME's recorder (1–2 points in the last session); a quieter comparison will tell.
+- Each frame is stamped when it reaches Flick, not when GNOME captured it, so frame timing is a little less even than GNOME's. Using GNOME's own capture times is next.
 
 This section will be updated with new numbers as these are fixed.
 
