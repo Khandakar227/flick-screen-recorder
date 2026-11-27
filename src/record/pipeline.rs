@@ -5,7 +5,9 @@ use super::audio::AudioPlan;
 use super::encoder::Encoder;
 use super::region::Crop;
 
-/// Frame rate of every recording.
+/// The most frames a second a recording takes. GNOME sends a frame only when
+/// the screen changes, so a recording has up to this many, each kept with
+/// its own timing.
 pub const FPS: u32 = 30;
 
 fn quoted_text(s: &str) -> Result<String, String> {
@@ -23,11 +25,11 @@ pub fn source_description(fd: i32, node: u32) -> String {
     )
 }
 
-/// A moving test pattern in place of the screen share (tests only).
+/// A moving test pattern at `fps` in place of the screen share (tests only).
 #[cfg(test)]
-pub fn test_source_description(w: u32, h: u32) -> String {
+pub fn test_source_description(w: u32, h: u32, fps: u32) -> String {
     format!(
-        "videotestsrc is-live=true pattern=ball ! video/x-raw,format=BGRx,width={w},height={h},framerate={FPS}/1 \
+        "videotestsrc is-live=true pattern=ball ! video/x-raw,format=BGRx,width={w},height={h},framerate={fps}/1 \
          ! appsink name=sink sync=false max-buffers=2 drop=true"
     )
 }
@@ -153,23 +155,23 @@ fn build(
         "appsrc name=src is-live=true format=time do-timestamp=true \
          caps=\"video/x-raw,format=BGRx,width={sw},height={sh},framerate=0/1\""
     );
+    // Each frame keeps the time it arrived, as GNOME's recorder does: forcing
+    // a fixed rate would repeat some frames and drop others.
     let convert = if enc.crops_with_meta() {
         format!(
-            "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,width={},height={} ! videorate \
-             ! video/x-raw(memory:VAMemory),framerate={FPS}/1",
+            "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,width={},height={}",
             crop.w, crop.h
         )
     } else {
         let right = sw.saturating_sub(crop.x + crop.w);
         let bottom = sh.saturating_sub(crop.y + crop.h);
         format!(
-            "videocrop left={} top={} right={right} bottom={bottom} ! videoconvert ! video/x-raw,format=I420 \
-             ! videorate ! video/x-raw,framerate={FPS}/1",
+            "videocrop left={} top={} right={right} bottom={bottom} ! videoconvert ! video/x-raw,format=I420",
             crop.x, crop.y
         )
     };
     let mut parts = vec![format!(
-        "{source} ! {convert} ! {} {} ! h264parse ! queue ! mux.",
+        "{source} ! {convert} ! {} name=video-enc {} ! h264parse ! queue ! mux.",
         enc.element(),
         enc.properties()
     )];
@@ -213,7 +215,7 @@ mod tests {
         w: 1280,
         h: 720,
     };
-    const VA_VIDEO: &str = r#"appsrc name=src is-live=true format=time do-timestamp=true caps="video/x-raw,format=BGRx,width=1920,height=1080,framerate=0/1" ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720 ! videorate ! video/x-raw(memory:VAMemory),framerate=30/1 ! vah264lpenc rate-control=cqp qpi=24 qpp=26 b-frames=0 key-int-max=60 ! h264parse ! queue ! mux."#;
+    const VA_VIDEO: &str = r#"appsrc name=src is-live=true format=time do-timestamp=true caps="video/x-raw,format=BGRx,width=1920,height=1080,framerate=0/1" ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720 ! vah264lpenc name=video-enc rate-control=cqp qpi=24 qpp=26 b-frames=0 key-int-max=60 ! h264parse ! queue ! mux."#;
     const DESKTOP: &str = r#"pipewiresrc name=audio-desktop stream-properties="props,stream.capture.sink=true" ! audio/x-raw ! audioconvert name=audio-desktop-convert ! audioresample name=audio-desktop-resample ! queue name=audio-desktop-queue ! audio-mix."#;
     const MIXER: &str = "audiomixer name=audio-mix ! audio/x-raw,rate=48000,channels=2 ! avenc_aac bitrate=160000 ! aacparse name=audio-parse ! queue name=audio-out-queue ! mux.";
 
@@ -237,7 +239,7 @@ mod tests {
     fn encode_description_x264_crops_with_videocrop() {
         assert_eq!(
             encode_description(Encoder::X264, (1920, 1080), CROP, None).unwrap(),
-            r#"appsrc name=src is-live=true format=time do-timestamp=true caps="video/x-raw,format=BGRx,width=1920,height=1080,framerate=0/1" ! videocrop left=320 top=180 right=320 bottom=180 ! videoconvert ! video/x-raw,format=I420 ! videorate ! video/x-raw,framerate=30/1 ! x264enc speed-preset=veryfast tune=zerolatency key-int-max=60 ! h264parse ! queue ! mux. matroskamux name=mux ! filesink name=file"#
+            r#"appsrc name=src is-live=true format=time do-timestamp=true caps="video/x-raw,format=BGRx,width=1920,height=1080,framerate=0/1" ! videocrop left=320 top=180 right=320 bottom=180 ! videoconvert ! video/x-raw,format=I420 ! x264enc name=video-enc speed-preset=veryfast tune=zerolatency key-int-max=60 ! h264parse ! queue ! mux. matroskamux name=mux ! filesink name=file"#
         );
     }
 
@@ -308,7 +310,7 @@ mod tests {
             "pipewiresrc fd=42 path=77 always-copy=false ! video/x-raw(memory:DMABuf),max-framerate=30/1 ! appsink name=sink sync=false max-buffers=2 drop=true"
         );
         assert_eq!(
-            test_source_description(640, 360),
+            test_source_description(640, 360, FPS),
             "videotestsrc is-live=true pattern=ball ! video/x-raw,format=BGRx,width=640,height=360,framerate=30/1 ! appsink name=sink sync=false max-buffers=2 drop=true"
         );
     }
@@ -345,7 +347,7 @@ mod tests {
             encode_description_with_test_audio(Encoder::X264, (640, 360), full, &branches).unwrap(),
             remux_description(true),
             remux_description(false),
-            test_source_description(640, 360),
+            test_source_description(640, 360, FPS),
         ] {
             assert!(gst::parse::launch(&d).is_ok(), "{d}");
         }

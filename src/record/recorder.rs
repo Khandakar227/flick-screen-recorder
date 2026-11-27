@@ -9,7 +9,7 @@ use super::audio::AudioPlan;
 use super::encoder::Encoder;
 use super::pipeline::{encode_with_branches, sound_branches, source_description};
 #[cfg(test)]
-use super::pipeline::{test_audio_branch, test_source_description, TestTone};
+use super::pipeline::{test_audio_branch, test_source_description, TestTone, FPS};
 use super::region::{rescale_crop, Crop};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -17,6 +17,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -34,6 +35,14 @@ pub enum Source {
     Test {
         width: u32,
         height: u32,
+    },
+    /// A moving test pattern sending `fps` frames a second, like GNOME while
+    /// a video plays (tests only).
+    #[cfg(test)]
+    TestAt {
+        width: u32,
+        height: u32,
+        fps: u32,
     },
     /// A test pattern that stops sending frames after `frames`, like GNOME
     /// when nothing on screen changes (tests only).
@@ -220,7 +229,11 @@ impl Recorder {
             Source::Test { width, height }
             | Source::TestWithAudio { width, height, .. }
             | Source::TestIdleAfter { width, height, .. } => {
-                (test_source_description(width, height), None)
+                (test_source_description(width, height, FPS), None)
+            }
+            #[cfg(test)]
+            Source::TestAt { width, height, fps } => {
+                (test_source_description(width, height, fps), None)
             }
         };
         let source = launch(&source_desc)?;
@@ -277,9 +290,17 @@ impl Recorder {
                             }
                         }
                         let buf = buffer.make_mut();
-                        // appsrc stamps buffers with the running time as they arrive.
-                        buf.set_pts(gst::ClockTime::NONE);
-                        buf.set_dts(gst::ClockTime::NONE);
+                        // appsrc stamps buffers with the running time as they
+                        // arrive. The first frame is stamped at the start
+                        // instead, so the picture begins with the sound and
+                        // covers any frames skipped before it.
+                        let at = if b.started {
+                            gst::ClockTime::NONE
+                        } else {
+                            Some(gst::ClockTime::ZERO)
+                        };
+                        buf.set_pts(at);
+                        buf.set_dts(at);
                         if b.crops_with_meta {
                             let c = b.crop;
                             match buf.meta_mut::<gst_video::VideoCropMeta>() {
@@ -389,6 +410,12 @@ impl Recorder {
         self.inner.bridge.lock().ok()?.first_push_after
     }
 
+    /// How many frames the screen share has sent (tests only).
+    #[cfg(test)]
+    pub fn frames_sent_for_test(&self) -> u64 {
+        self.inner.bridge.lock().map(|b| b.seen as u64).unwrap_or(0)
+    }
+
     /// Simulates the screen share ending on its own.
     #[cfg(test)]
     pub fn end_source_for_test(&self) {
@@ -441,6 +468,52 @@ fn watch_tracks(encode: &gst::Pipeline, written: &Written) {
     }
 }
 
+/// GStreamer's VA encoders stamp their output as if frames came at a fixed
+/// rate, but GNOME sends a frame only when the screen changes. Frames leave
+/// the encoder in the order they went in (no B-frames), so each encoded
+/// picture gets its own frame's time back, shifted by whatever offset the
+/// encoder applies to its output.
+fn keep_frame_times(encode: &gst::Pipeline) -> Result<(), String> {
+    let enc = encode
+        .by_name("video-enc")
+        .ok_or("Couldn't set up the recording.")?;
+    let (Some(sink), Some(src)) = (enc.static_pad("sink"), enc.static_pad("src")) else {
+        return Err("Couldn't set up the recording.".into());
+    };
+    let times = Arc::new(Mutex::new(VecDeque::<gst::ClockTime>::new()));
+    let incoming = times.clone();
+    sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+            if let Ok(mut q) = incoming.lock() {
+                q.push_back(pts);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    let offset = Mutex::new(None::<gst::ClockTime>);
+    src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let Some(original) = times.lock().ok().and_then(|mut q| q.pop_front()) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Some(buffer) = info.buffer_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Some(stamped) = buffer.pts() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let shift = match offset.lock() {
+            Ok(mut o) => *o.get_or_insert(stamped.saturating_sub(original)),
+            Err(_) => return gst::PadProbeReturn::Ok,
+        };
+        let b = buffer.make_mut();
+        b.set_pts(original + shift);
+        b.set_dts(original + shift);
+        b.set_duration(gst::ClockTime::NONE);
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
+}
+
 /// Starts the encoder pipeline. A sound source that can't start (no such
 /// device, nothing to link to) is left out and the pipeline built again
 /// without it, so the picture is never lost to a sound problem. Returns the
@@ -460,6 +533,7 @@ fn start_encoder(
             encoder, stream, crop, &branches, aac,
         )?)?;
         set_location(&encode, "file", out)?;
+        keep_frame_times(&encode)?;
         watch_tracks(&encode, written);
         if encode.set_state(gst::State::Playing).is_ok() {
             let names = branches.into_iter().map(|(n, _)| n).collect();
@@ -667,7 +741,7 @@ fn finish(inner: &Rc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::encoder::pick_installed;
+    use crate::record::encoder::{pick_installed, Encoder};
     use crate::record::region::Crop;
     use crate::record::testutil::inspect;
     use gstreamer as gst;
@@ -741,6 +815,16 @@ mod tests {
         body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path),
     ) {
         gst::init().unwrap();
+        with_source_encoded_by(source, pick_installed().unwrap(), body);
+    }
+
+    /// `with_source`, encoding with `encoder`.
+    fn with_source_encoded_by(
+        source: Source,
+        encoder: Encoder,
+        body: impl FnOnce(&glib::MainContext, &Recorder, &Events, &Path),
+    ) {
+        gst::init().unwrap();
         let ctx = glib::MainContext::new();
         ctx.with_thread_default(|| {
             let tmp = tempfile::tempdir().unwrap();
@@ -751,7 +835,7 @@ mod tests {
                 source,
                 (640, 360),
                 FULL,
-                pick_installed().unwrap(),
+                encoder,
                 None,
                 out.clone(),
                 Rc::new(move |e| ev.borrow_mut().push(e)),
@@ -781,6 +865,70 @@ mod tests {
                 video.span()
             );
         });
+    }
+
+    #[test]
+    fn a_still_screen_keeps_its_timing_in_the_mp4() {
+        // Frames now carry their own times, with gaps while the screen is
+        // still; the MP4 must keep them, not squeeze them together.
+        let source = Source::TestIdleAfter {
+            width: 640,
+            height: 360,
+            frames: 15,
+        };
+        with_source(source, |ctx, rec, ev, out| {
+            run_until(ctx, Duration::from_millis(2500), || false);
+            rec.stop();
+            run_until(ctx, Duration::from_secs(10), || finished(ev));
+            let mkv = inspect(out, "matroskademux").video.unwrap();
+            let mp4 = out.with_extension("mp4");
+            crate::record::finalize::remux(out, &mp4, false).unwrap();
+            let video = inspect(&mp4, "qtdemux").video.unwrap();
+            assert_eq!(video.buffers, mkv.buffers);
+            assert!(
+                video.span() >= gst::ClockTime::from_mseconds(2200),
+                "the MP4 lasts {}",
+                video.span()
+            );
+        });
+    }
+
+    /// Records a 20 fps screen for a second with `encoder` and checks
+    /// every frame it sent is in the file exactly once.
+    fn keeps_every_frame_once(encoder: Encoder) {
+        // GNOME sends a frame only when the screen changes, at most 30 a
+        // second: a video playing at 20 fps sends 20. Padding to a fixed
+        // 30 fps would repeat some of them, and drop others whenever two
+        // land in the same 1/30 s slot.
+        let source = Source::TestAt {
+            width: 640,
+            height: 360,
+            fps: 20,
+        };
+        with_source_encoded_by(source, encoder, |ctx, rec, ev, out| {
+            run_until(ctx, Duration::from_secs(1), || false);
+            rec.stop();
+            run_until(ctx, Duration::from_secs(10), || finished(ev));
+            assert!(finished_into(ev, out), "{:?}", ev.borrow());
+            let sent = rec.frames_sent_for_test();
+            let (frames, _, _) = decode(out);
+            assert!(sent >= 15, "only {sent} frames sent");
+            // Plus the last frame once more at stop, so the video lasts until then.
+            assert_eq!(
+                frames,
+                sent + 1,
+                "{encoder:?}: {sent} frames sent, {frames} recorded"
+            );
+        });
+    }
+
+    #[test]
+    fn every_frame_the_screen_sends_is_kept_once() {
+        // One after the other, so the suite doesn't run two more recordings
+        // at once.
+        gst::init().unwrap();
+        keeps_every_frame_once(pick_installed().unwrap());
+        keeps_every_frame_once(Encoder::X264);
     }
 
     fn with_recording(
@@ -1174,8 +1322,17 @@ mod tests {
                 );
                 rec.stop();
                 run_until(ctx, Duration::from_secs(10), || finished(ev));
-                // The opening is filled with the first clean frame, so the video is still full length.
-                assert!(inspect(out, "matroskademux").video.unwrap().buffers >= 45);
+                // The opening is filled with the first clean frame, so the
+                // video still starts when the recording did, with the sound.
+                let start = inspect(out, "matroskademux")
+                    .video
+                    .unwrap()
+                    .first_pts
+                    .unwrap();
+                assert!(
+                    start <= gst::ClockTime::from_mseconds(50),
+                    "video starts at {start}"
+                );
             },
         );
     }
