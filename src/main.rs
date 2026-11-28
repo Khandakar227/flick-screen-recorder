@@ -27,6 +27,7 @@ fn renderer_to_set(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
 }
 
 fn main() -> gtk::glib::ExitCode {
+    mem::keep_big_blocks_out_of_the_heap();
     // The requesting process's start time, forwarded to the running instance
     // for latency marks (see `timing`).
     if std::env::var_os("FLICK_T0").is_none() {
