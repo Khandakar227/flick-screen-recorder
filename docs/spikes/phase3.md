@@ -198,6 +198,15 @@ The same procedure as run 2, with the fixed build installed. The load average wa
   - GTK, GStreamer and other shared files: about 52 MB RSS, under 5 MB private.
   - Mesa: 8.3 MB, loaded during the recording.
 
+### A regression found on the way: recordings with sound stayed `.mkv`
+
+Your 50 s recording from 2026-11-27 15:12 (area, with sound) was left as an `.mkv`. Converting it to MP4 hung until Flick's 60 s timeout.
+
+- **Cause:** since the frame-timing fix, a still screen gives a video frame only every 0.5–0.75 s. While `mp4mux` waits for the next picture, the demuxer fills the 1 s sound queue and blocks before it reaches that frame, and the two lock up.
+- **What isolated it:** video alone and sound alone converted fine. Synthetic 1 and 2 fps video with sound hung too, and unlimited queues fixed both.
+- **Fix:** the conversion with sound now uses queues with no size limit. The file is on disk, so they hold only what one track runs ahead of the other.
+- **Test:** `remux_with_audio_and_a_mostly_still_screen` converts 2 fps video with 10 s of sound. Before the fix it failed after 60 s; now it finishes in a fraction of a second.
+
 ### Logout during a recording
 
 Flick got SIGTERM 4 s into a recording (desktop sound on). It exited, finished the file (`finalized` was logged) and left a playable MP4. **Passed.**

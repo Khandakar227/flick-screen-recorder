@@ -189,11 +189,19 @@ fn build(
 
 /// Repackages the finished `.mkv` (`in`) as an `.mp4` (`out`) without
 /// re-encoding; the caller sets both paths as properties.
+///
+/// With sound, the queues have no size limit. A still screen gives a video
+/// frame only every half second or so, and while the muxer waits for the next
+/// one the sound queue fills; a capped queue would block the demuxer before it
+/// reached that frame. The file is on disk, so the queues hold no more than
+/// one track runs ahead of the other.
 pub fn remux_description(has_audio: bool) -> String {
     if has_audio {
-        "filesrc name=in ! matroskademux name=demux demux.video_0 ! h264parse ! queue ! mux. \
-         demux.audio_0 ! aacparse ! queue ! mux. mp4mux name=mux faststart=true ! filesink name=out"
-            .into()
+        const Q: &str = "queue max-size-time=0 max-size-buffers=0 max-size-bytes=0";
+        format!(
+            "filesrc name=in ! matroskademux name=demux demux.video_0 ! h264parse ! {Q} ! mux. \
+             demux.audio_0 ! aacparse ! {Q} ! mux. mp4mux name=mux faststart=true ! filesink name=out"
+        )
     } else {
         "filesrc name=in ! matroskademux ! h264parse ! queue ! mux. \
          mp4mux name=mux faststart=true ! filesink name=out"
@@ -299,7 +307,7 @@ mod tests {
     fn remux_with_audio_exact() {
         assert_eq!(
             remux_description(true),
-            "filesrc name=in ! matroskademux name=demux demux.video_0 ! h264parse ! queue ! mux. demux.audio_0 ! aacparse ! queue ! mux. mp4mux name=mux faststart=true ! filesink name=out"
+            "filesrc name=in ! matroskademux name=demux demux.video_0 ! h264parse ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! mux. demux.audio_0 ! aacparse ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! mux. mp4mux name=mux faststart=true ! filesink name=out"
         );
     }
 

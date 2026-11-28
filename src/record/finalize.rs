@@ -204,4 +204,31 @@ mod tests {
         assert_eq!(s.video.as_ref().map(|v| v.buffers), Some(60), "{s:?}");
         assert!(s.audio.as_ref().is_some_and(|a| a.buffers > 0), "{s:?}");
     }
+
+    #[test]
+    fn remux_with_audio_and_a_mostly_still_screen() {
+        // GNOME sends frames only when the screen changes, so a still screen
+        // gives a video frame every half second or so while the sound runs
+        // on. The demuxer then fills the sound queue while the muxer waits
+        // for the next picture, and with small queues the two lock up.
+        gst::init().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let (mkv, mp4) = (t.path().join("a.mkv"), t.path().join("a.mp4"));
+        run(&format!(
+            "videotestsrc num-buffers=20 ! video/x-raw,width=320,height=240,framerate=2/1 ! x264enc ! h264parse ! queue ! mux. \
+             audiotestsrc num-buffers=469 ! audio/x-raw,rate=48000,channels=2 ! avenc_aac ! aacparse ! queue ! mux. \
+             matroskamux name=mux ! filesink location=\"{}\"",
+            mkv.display()
+        ));
+        let started = std::time::Instant::now();
+        remux(&mkv, &mp4, true).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+        let s = crate::record::testutil::inspect(&mp4, "qtdemux");
+        assert_eq!(s.video.as_ref().map(|v| v.buffers), Some(20), "{s:?}");
+        assert!(s.audio.as_ref().is_some_and(|a| a.buffers >= 460), "{s:?}");
+    }
 }
