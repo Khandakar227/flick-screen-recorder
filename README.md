@@ -85,22 +85,25 @@ In an earlier, busier pair of runs (load average 16–23, before that fix), GNOM
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.svg">
-  <img src="docs/images/memory-light.svg" alt="Flick's resident memory over a 13-minute session: 49 MB at a fresh start, about 183 MB after ten screenshots, about 252 MB while recording and 217 MB afterwards; 49 MB again after a restart." width="720">
+  <img src="docs/images/memory-light.svg" alt="Flick's resident memory while idle, after each step, now and before the memory fixes: fresh start 49 MB and 49 MB; after 3 screenshots 78 MB and 183 MB; after a recording 113 MB and 211 MB; after 3 more screenshots 113 MB and 249 MB." width="720">
 </picture>
+
+Flick now draws its panel with GTK's software renderer, so it never loads the GPU drawing libraries (Mesa) that GTK's default renderer brings in and keeps. It also stops the system allocator from keeping the memory of freed screen images. Idle after screenshots and a recording, it holds **113 MB, of which 34 MB is its own**. The rest is shared libraries (other apps use them too), and the system can reclaim those pages when it needs them. The panel also opens a little faster than before.
 
 | | Measured |
 |---|---|
 | Idle in the background | 0% CPU, 49 MB resident (29 MB proportional) |
+| Idle after screenshots and a recording | 113 MB resident, 34 MB of it Flick's own (was 183–249 MB) |
 | <kbd>Print</kbd> → frozen screen with the panel | 160–340 ms in everyday use, 410–570 ms during a busy run |
 | Capture → image on the clipboard | 11–33 ms |
 | Capture → PNG saved | 34–90 ms |
 | CPU while recording 1080p30 with the mic, during a big C++ build | 12.3% of one core for Flick (95th percentile 14.9%), plus 6% for GNOME Shell and PipeWire |
-| Memory while recording | 200–250 MB resident |
+| Memory while recording, before the memory fixes | 200–250 MB resident |
 | <kbd>Enter</kbd> → recording starts | 0.4–0.9 s, and up to 2.3 s on a very busy machine |
 | Killed with `kill -9` after a minute of recording | the `.mkv` left behind decodes completely: 1,741 frames plus stereo AAC |
 
 **Still being worked on:**
-- Memory doesn't drop back to its fresh-start level after the first capture; it stays at about 170–220 MB.
+- After the first recording, the FFmpeg libraries behind the AAC sound encoder stay loaded (24 MB resident, 5.5 MB of it Flick's own). A lighter encoder would avoid that.
 - Recording starts 0.4–0.9 s after <kbd>Enter</kbd>, where the goal is under 0.25 s.
 - Under load, Flick may still miss slightly more of a video's frames than GNOME's recorder (1–2 points in the last session); a quieter comparison will tell.
 - Each frame is stamped when it reaches Flick, not when GNOME captured it, so frame timing is a little less even than GNOME's. Using GNOME's own capture times is next.

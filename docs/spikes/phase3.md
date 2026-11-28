@@ -40,7 +40,7 @@ Where the memory goes while recording (`/proc/PID/smaps`):
 - 7 MB Intel's VA driver
 - FFmpeg libraries (`avenc_aac`), which also pull in `libflite`
 
-Under investigation.
+Fixed on 2026-11-28; see "Memory after use" below.
 
 ### Latency (ms, from Flick's `FLICK_TIMING` log)
 
@@ -159,6 +159,49 @@ The same procedure as run 2, with the fixed build installed. The load average wa
 - **Start** (<kbd>Enter</kbd> to the first frame): 911 ms (overlay 1,039 ms under load) and 371 ms.
 - One GNOME round had a higher match error (median 6.96, p99 8.15, and 34 backward steps). Something on screen, probably a notification, covered part of the video.
 
+## Memory after use (2026-11-28)
+
+**How it was measured.**
+- `memprobe.sh` and `memprobe2.sh`, with `smaps.py` (kept outside the repo).
+- Each pass started a fresh Flick, then took screenshots and a 5 s recording (desktop sound on, mic off) over a full-screen muted test video. After each step it waited 3 s, past the 1 s `malloc_trim`, then grouped `/proc/PID/smaps` by owner.
+- "Private dirty" is memory only Flick holds and the kernel can't drop.
+
+### Probe 1: GTK's default renderer vs cairo (build 9f9c85b)
+
+| After… | Default (GL) RSS / private dirty | `GSK_RENDERER=cairo` RSS / private dirty |
+|---|---|---|
+| Fresh start | 48.7 / 12.5 | 49.0 / 12.5 |
+| 3 screenshots | **183.1** / 81.6 (heap 69.2, Mesa 55.8 RSS) | **94.9** / 43.2 (heap 38.7, Mesa 1.1) |
+| A 5 s recording | 210.8 / 83.0 (FFmpeg +17 RSS) | 128.3 / 50.0 |
+| 3 more screenshots | 248.7 / 120.9 (heap 102.6) | 160.9 / 82.6 (heap 72.2) |
+
+- **GTK's GL renderer** loads Mesa (`libLLVM`, `libgallium`) for the first screenshot, adds about 30 MB of heap, and keeps both.
+- **The panel was faster with cairo:** Print → visible took 201–344 ms against 245–535 ms. Saving times were the same.
+- **Heap grew about 8 MB per screenshot** (Flick's `after-release` log), roughly one 1080p RGBA frame. In the GL pass it grew from the start; in the cairo pass, only after the recording.
+
+### Probe 2: the cairo build (4a9a295), normal allocator vs fixed mmap threshold
+
+| After… | cairo, normal allocator | cairo + `MALLOC_MMAP_THRESHOLD_=1048576` |
+|---|---|---|
+| 3 screenshots | 125.5 / 73.6 | **78.2** / 26.3 |
+| A recording | 167.2 / 88.7 | **112.6** / 34.0 |
+| 3 more screenshots | 160.3 / 81.7 | **112.6** / 34.0 |
+| 6 more screenshots | 161.1 / 82.5 | **112.7** / 34.1 |
+
+- **`after-release` log:** normal allocator 101, 110, 125, then after the recording 167, 167, 160, 160, 152, 153, 161. With the fixed threshold, 78, 78, 78, then 112 for all seven later steps.
+- **Diagnosis:** this is the allocator, not a leak. glibc raises `M_MMAP_THRESHOLD` to the size of each big block it frees, up to 32 MiB. After the first frame is freed, later 8 MB frames come from the heap, and `malloc_trim` only gets some of that back.
+- **Fix (eabd94b):** `mallopt(M_MMAP_THRESHOLD, 1 MiB)` first thing in `main`, which also turns off the raising. The test checks that a second 8 MB block, allocated after the first was freed, still has the `IS_MMAPPED` bit. Before the fix it was in the heap.
+- **Panel speed was unchanged:** 225–297 ms, against 207–356 ms without the setting.
+- **What remains at 112.7 MB:**
+  - Heap and anonymous memory: 23.8 MB, all private.
+  - FFmpeg: 23.8 MB RSS, 5.5 MB private, loaded by `avenc_aac` on the first recording.
+  - GTK, GStreamer and other shared files: about 52 MB RSS, under 5 MB private.
+  - Mesa: 8.3 MB, loaded during the recording.
+
+### Logout during a recording
+
+Flick got SIGTERM 4 s into a recording (desktop sound on). It exited, finished the file (`finalized` was logged) and left a playable MP4. **Passed.**
+
 ## Still to do
 
 - **Frame timestamps from PipeWire:** use the buffer's capture time, mapped into the encoder's running time, instead of the arrival time, so frame timing is as even as GNOME's.
@@ -168,4 +211,6 @@ The same procedure as run 2, with the fixed build installed. The load average wa
 - **Desktop-sound A/V sync:** flash-vs-beep offsets over 10 minutes; the analysis script is ready.
 - **10-minute run on a quieter machine.**
 - **Playback check** in Firefox, Chrome and VLC.
-- **Live checks** of SIGTERM during a recording, and of the start-latency and memory fixes.
+- **Start latency:** <kbd>Enter</kbd> to the first frame is still 0.4–0.9 s (goal under 0.25 s).
+- **A lighter AAC encoder** (`voaacenc`) would avoid loading FFmpeg on the first recording.
+- **Recording CPU with the fixed mmap threshold:** it should be unchanged, since the VA path passes GPU buffers and doesn't allocate a large block per frame. Confirm it in the next comparison run.
